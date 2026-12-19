@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chronicle-core",
+    "crates/chronicle-storage",
+    "crates/chronicle-sdk",
+    "crates/chronicle-engine",
+    "crates/chronicle-server",
+    "crates/chronicle-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+chronicle-core = { path = "crates/chronicle-core" }
+chronicle-storage = { path = "crates/chronicle-storage" }
+chronicle-sdk = { path = "crates/chronicle-sdk" }
+chronicle-engine = { path = "crates/chronicle-engine" }
+chronicle-server = { path = "crates/chronicle-server" }
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

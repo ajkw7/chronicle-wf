@@ -1,0 +1,123 @@
+use chronicle_core::{
+    ActivityTask, DlqEntry, DlqEntryId, EventId, HistoryEvent, OutboxId, OutboxMessage,
+    QueueStats, RunId, TaskToken, TimerRecord, WorkflowExecutionRecord, WorkflowId, WorkflowStatus,
+    WorkflowTask,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Serializable snapshot form using entry vectors so tuple/composite keys round-trip cleanly in JSON.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoreSnapshot {
+    executions: Vec<((WorkflowId, RunId), WorkflowExecutionRecord)>,
+    latest_runs: BTreeMap<WorkflowId, RunId>,
+    histories: Vec<((WorkflowId, RunId), Vec<HistoryEvent>)>,
+    workflow_tasks: BTreeMap<TaskToken, WorkflowTask>,
+    activity_tasks: BTreeMap<TaskToken, ActivityTask>,
+    timers: Vec<((WorkflowId, RunId, EventId), TimerRecord)>,
+    outbox: BTreeMap<OutboxId, OutboxMessage>,
+    dlq: BTreeMap<DlqEntryId, DlqEntry>,
+    pending_workflow_tasks: Vec<(WorkflowId, RunId)>,
+    needs_reschedule: Vec<(WorkflowId, RunId)>,
+}
+
+/// Serializable durable state snapshot holding all workflow, queue, timer, outbox, and DLQ tables.
+#[derive(Debug, Clone, Default)]
+pub struct StoreState {
+    pub executions: BTreeMap<(WorkflowId, RunId), WorkflowExecutionRecord>,
+    pub latest_runs: BTreeMap<WorkflowId, RunId>,
+    pub histories: BTreeMap<(WorkflowId, RunId), Vec<HistoryEvent>>,
+    pub workflow_tasks: BTreeMap<TaskToken, WorkflowTask>,
+    pub activity_tasks: BTreeMap<TaskToken, ActivityTask>,
+    pub timers: BTreeMap<(WorkflowId, RunId, EventId), TimerRecord>,
+    pub outbox: BTreeMap<OutboxId, OutboxMessage>,
+    pub dlq: BTreeMap<DlqEntryId, DlqEntry>,
+    /// Tracks runs that currently have an active (pending or leased) workflow task.
+    pub pending_workflow_tasks: BTreeSet<(WorkflowId, RunId)>,
+    /// Tracks runs that received new events while a workflow task was already active.
+    pub needs_reschedule: BTreeSet<(WorkflowId, RunId)>,
+}
+
+impl StoreState {
+    pub fn to_snapshot_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let snap = StoreSnapshot {
+            executions: self
+                .executions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            latest_runs: self.latest_runs.clone(),
+            histories: self
+                .histories
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            workflow_tasks: self.workflow_tasks.clone(),
+            activity_tasks: self.activity_tasks.clone(),
+            timers: self
+                .timers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            outbox: self.outbox.clone(),
+            dlq: self.dlq.clone(),
+            pending_workflow_tasks: self.pending_workflow_tasks.iter().cloned().collect(),
+            needs_reschedule: self.needs_reschedule.iter().cloned().collect(),
+        };
+        serde_json::to_vec(&snap)
+    }
+
+    pub fn from_snapshot_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let snap: StoreSnapshot = serde_json::from_slice(bytes)?;
+        Ok(Self {
+            executions: snap.executions.into_iter().collect(),
+            latest_runs: snap.latest_runs,
+            histories: snap.histories.into_iter().collect(),
+            workflow_tasks: snap.workflow_tasks,
+            activity_tasks: snap.activity_tasks,
+            timers: snap.timers.into_iter().collect(),
+            outbox: snap.outbox,
+            dlq: snap.dlq,
+            pending_workflow_tasks: snap.pending_workflow_tasks.into_iter().collect(),
+            needs_reschedule: snap.needs_reschedule.into_iter().collect(),
+        })
+    }
+    pub fn queue_stats(&self) -> QueueStats {
+        let mut stats = QueueStats::default();
+        for exec in self.executions.values() {
+            match exec.status {
+                WorkflowStatus::Running => stats.workflows_running += 1,
+                WorkflowStatus::Completed => stats.workflows_completed += 1,
+                WorkflowStatus::Failed => stats.workflows_failed += 1,
+                WorkflowStatus::Canceled => stats.workflows_canceled += 1,
+                WorkflowStatus::ContinuedAsNew => stats.workflows_continued_as_new += 1,
+                WorkflowStatus::Terminated => stats.workflows_terminated += 1,
+            }
+        }
+        for task in self.workflow_tasks.values() {
+            if task.leased_by.is_some() {
+                stats.workflow_tasks_leased += 1;
+            } else {
+                stats.workflow_tasks_pending += 1;
+            }
+        }
+        for task in self.activity_tasks.values() {
+            if task.leased_by.is_some() {
+                stats.activity_tasks_leased += 1;
+            } else {
+                stats.activity_tasks_pending += 1;
+            }
+        }
+        stats.timers_active = self.timers.len();
+        for msg in self.outbox.values() {
+            match msg.status {
+                chronicle_core::OutboxStatus::Pending => stats.outbox_pending += 1,
+                chronicle_core::OutboxStatus::Dispatched => stats.outbox_dispatched += 1,
+                chronicle_core::OutboxStatus::DeadLettered => stats.outbox_dead_lettered += 1,
+            }
+        }
+        stats.dlq_total = self.dlq.len();
+        stats.dlq_unreplayed = self.dlq.values().filter(|e| e.replayed_at.is_none()).count();
+        stats
+    }
+}

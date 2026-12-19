@@ -1,0 +1,27 @@
+[package]
+name = "chronicle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chronicle"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chronicle-core.workspace = true
+chronicle-engine.workspace = true
+chronicle-sdk.workspace = true
+chronicle-server.workspace = true
+chronicle-storage.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
