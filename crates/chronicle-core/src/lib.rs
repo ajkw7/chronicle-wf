@@ -6,7 +6,7 @@ pub mod ids;
 pub mod retry;
 pub mod tasks;
 
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use clock::{Clock, ManualClock, SystemClock, duration_ms};
 pub use commands::Command;
 pub use error::{ActivityError, ChronicleError, NonDeterminismError, WorkflowError};
 pub use events::{EventPayload, HistoryEvent, ParentRef, TimeoutType, WorkflowTaskFailureCause};

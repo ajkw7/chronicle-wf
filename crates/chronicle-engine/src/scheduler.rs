@@ -1,3 +1,4 @@
+use crate::engine::stop_requested;
 use chronicle_core::{ChronicleError, ReclaimReport};
 use chronicle_storage::WorkflowStore;
 use std::sync::Arc;
@@ -40,13 +41,8 @@ impl TimerAndLeaseService {
             if let Err(err) = self.tick_once() {
                 warn!(%err, "timer/lease scheduler tick error");
             }
-            tokio::select! {
-                _ = tokio::time::sleep(self.poll_interval) => {}
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
+            if stop_requested(&mut shutdown, self.poll_interval).await {
+                break;
             }
         }
     }

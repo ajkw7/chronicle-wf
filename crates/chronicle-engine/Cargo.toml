@@ -12,10 +12,12 @@ chronicle-core.workspace = true
 chronicle-sdk.workspace = true
 chronicle-storage.workspace = true
 futures-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true

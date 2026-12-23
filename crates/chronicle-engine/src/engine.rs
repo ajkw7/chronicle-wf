@@ -4,10 +4,25 @@ use crate::scheduler::TimerAndLeaseService;
 use crate::worker::Worker;
 use chronicle_core::Clock;
 use chronicle_storage::WorkflowStore;
+use futures_util::future::join_all;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// Waits for `interval`. Returns whether shutdown was requested by the end of it, at once if it is.
+pub(crate) async fn stop_requested(
+    shutdown: &mut watch::Receiver<bool>,
+    interval: Duration,
+) -> bool {
+    let stop = async {
+        if shutdown.wait_for(|stop| *stop).await.is_err() {
+            // Nobody is left to request it.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::time::timeout(interval, stop).await.is_ok()
+}
 
 /// High-level facade bundling the store, client, timer/lease scheduler, outbox relay, and workers.
 pub struct Engine {
@@ -82,9 +97,27 @@ impl Engine {
     }
 
     pub async fn shutdown(mut self) {
+        self.stop().await;
+    }
+
+    /// Takes on no further work and waits until the running turns, activities and outbox deliveries
+    /// have finished. May be given up on, to call [`Self::abort`] instead.
+    pub async fn stop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        for handle in self.handles.drain(..) {
+        while let Some(handle) = self.handles.last_mut() {
             let _ = handle.await;
+            self.handles.pop();
         }
+    }
+
+    /// Stops without waiting for activities and outbox deliveries. As after a crash, they run again
+    /// once their leases have expired.
+    pub async fn abort(self) {
+        let _ = self.shutdown_tx.send(true);
+        for handle in &self.handles {
+            handle.abort();
+        }
+        // Code that blocks its thread cannot be aborted.
+        let _ = tokio::time::timeout(Duration::from_secs(1), join_all(self.handles)).await;
     }
 }

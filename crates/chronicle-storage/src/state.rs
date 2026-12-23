@@ -1,10 +1,11 @@
 use chronicle_core::{
-    ActivityTask, DlqEntry, DlqEntryId, EventId, HistoryEvent, OutboxId, OutboxMessage,
-    QueueStats, RunId, TaskToken, TimerRecord, WorkflowExecutionRecord, WorkflowId, WorkflowStatus,
+    ActivityTask, DlqEntry, DlqEntryId, EventId, HistoryEvent, OutboxId, OutboxMessage, QueueStats,
+    RunId, TaskToken, TimerRecord, WorkflowExecutionRecord, WorkflowId, WorkflowStatus,
     WorkflowTask,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// Serializable snapshot form using entry vectors so tuple/composite keys round-trip cleanly in JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -19,6 +20,11 @@ struct StoreSnapshot {
     dlq: BTreeMap<DlqEntryId, DlqEntry>,
     pending_workflow_tasks: Vec<(WorkflowId, RunId)>,
     needs_reschedule: Vec<(WorkflowId, RunId)>,
+    // Absent from snapshots written before WAL frames were numbered.
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    compacted_legacy_wal: Option<String>,
 }
 
 /// Serializable durable state snapshot holding all workflow, queue, timer, outbox, and DLQ tables.
@@ -36,9 +42,73 @@ pub struct StoreState {
     pub pending_workflow_tasks: BTreeSet<(WorkflowId, RunId)>,
     /// Tracks runs that received new events while a workflow task was already active.
     pub needs_reschedule: BTreeSet<(WorkflowId, RunId)>,
+    /// Sequence number of the last WAL frame applied to this state.
+    pub last_seq: u64,
+    /// Digest of the first frame of the unnumbered (pre-sequence) WAL whose frames this state
+    /// already contains, if any.
+    pub compacted_legacy_wal: Option<String>,
+}
+
+/// All keys after `key`, or all keys. The key itself need not exist any more.
+fn keys_after<K>(key: Option<&K>) -> (Bound<&K>, Bound<&K>) {
+    (
+        key.map_or(Bound::Unbounded, Bound::Excluded),
+        Bound::Unbounded,
+    )
 }
 
 impl StoreState {
+    pub(crate) fn workflows_page(
+        &self,
+        after: Option<&WorkflowId>,
+        limit: usize,
+    ) -> Vec<WorkflowExecutionRecord> {
+        self.latest_runs
+            .range::<WorkflowId, _>(keys_after(after))
+            .filter_map(|(id, run)| self.executions.get(&(id.clone(), run.clone())))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn history_page(
+        &self,
+        workflow_id: &WorkflowId,
+        run_id: Option<&RunId>,
+        after: Option<EventId>,
+        limit: usize,
+    ) -> Option<(RunId, Vec<HistoryEvent>)> {
+        let run_id = run_id.or_else(|| self.latest_runs.get(workflow_id))?;
+        let events = self.histories.get(&(workflow_id.clone(), run_id.clone()))?;
+        let start = events.partition_point(|e| after.is_some_and(|a| e.event_id <= a));
+        let page = events[start..].iter().take(limit).cloned().collect();
+        Some((run_id.clone(), page))
+    }
+
+    pub(crate) fn dlq_page(
+        &self,
+        include_replayed: bool,
+        after: Option<&DlqEntryId>,
+        limit: usize,
+    ) -> Vec<DlqEntry> {
+        self.dlq
+            .range::<DlqEntryId, _>(keys_after(after))
+            .map(|(_, entry)| entry)
+            .filter(|e| include_replayed || e.replayed_at.is_none())
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn outbox_page(&self, after: Option<&OutboxId>, limit: usize) -> Vec<OutboxMessage> {
+        self.outbox
+            .range::<OutboxId, _>(keys_after(after))
+            .map(|(_, msg)| msg)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
     pub fn to_snapshot_json(&self) -> Result<Vec<u8>, serde_json::Error> {
         let snap = StoreSnapshot {
             executions: self
@@ -63,6 +133,8 @@ impl StoreState {
             dlq: self.dlq.clone(),
             pending_workflow_tasks: self.pending_workflow_tasks.iter().cloned().collect(),
             needs_reschedule: self.needs_reschedule.iter().cloned().collect(),
+            last_seq: self.last_seq,
+            compacted_legacy_wal: self.compacted_legacy_wal.clone(),
         };
         serde_json::to_vec(&snap)
     }
@@ -80,6 +152,8 @@ impl StoreState {
             dlq: snap.dlq,
             pending_workflow_tasks: snap.pending_workflow_tasks.into_iter().collect(),
             needs_reschedule: snap.needs_reschedule.into_iter().collect(),
+            last_seq: snap.last_seq,
+            compacted_legacy_wal: snap.compacted_legacy_wal,
         })
     }
     pub fn queue_stats(&self) -> QueueStats {
@@ -117,7 +191,11 @@ impl StoreState {
             }
         }
         stats.dlq_total = self.dlq.len();
-        stats.dlq_unreplayed = self.dlq.values().filter(|e| e.replayed_at.is_none()).count();
+        stats.dlq_unreplayed = self
+            .dlq
+            .values()
+            .filter(|e| e.replayed_at.is_none())
+            .count();
         stats
     }
 }

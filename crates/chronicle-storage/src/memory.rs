@@ -1,14 +1,14 @@
 use crate::ops::{
-    WalMutation, apply_mutation, count_due_timers, count_reclaimable, pick_activity_task,
-    pick_workflow_task, resolve_seed,
+    RULES_CURRENT, WalMutation, apply_mutation, count_due_timers, count_reclaimable,
+    pick_activity_task, pick_workflow_task, resolve_seed,
 };
 use crate::state::StoreState;
 use crate::trait_def::WorkflowStore;
 use chronicle_core::{
-    ActivityTask, ChronicleError, Clock, Command, DlqEntry, DlqEntryId, HistoryEvent, OutboxId,
-    OutboxMessage, OutboxStatus, QueueStats, ReclaimReport, RetryPolicy, RunId,
+    ActivityTask, ChronicleError, Clock, Command, DlqEntry, DlqEntryId, EventId, HistoryEvent,
+    OutboxId, OutboxMessage, OutboxStatus, QueueStats, ReclaimReport, RetryPolicy, RunId,
     StartWorkflowRequest, SystemClock, TaskQueue, TaskToken, WorkflowExecutionRecord, WorkflowId,
-    WorkflowTask, WorkflowTaskFailureCause,
+    WorkflowTask, WorkflowTaskFailureCause, duration_ms,
 };
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
@@ -66,6 +66,7 @@ impl WorkflowStore for MemoryStore {
             run_id: run_id.clone(),
             seed,
             wf_task_token: TaskToken::generate(),
+            parent_task_token: Some(TaskToken::generate()),
             now: self.clock.now(),
         };
         apply_mutation(&mut guard, &mutation)?;
@@ -93,7 +94,7 @@ impl WorkflowStore for MemoryStore {
         let mutation = WalMutation::PollWorkflowTask {
             token: token.clone(),
             worker_id: worker_id.to_owned(),
-            lease_duration_ms: lease_duration.as_millis() as u64,
+            lease_duration_ms: duration_ms(lease_duration),
             now,
         };
         apply_mutation(&mut guard, &mutation)?;
@@ -119,12 +120,13 @@ impl WorkflowStore for MemoryStore {
             .write()
             .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
         let token_budget = commands.len().saturating_add(4);
+        let run_budget = commands.len();
         let mutation = WalMutation::CompleteWorkflowTask {
             token: token.clone(),
             worker_id: worker_id.to_owned(),
             commands,
             generated_tokens: generate_tokens(token_budget),
-            generated_run_ids: generate_runs(4),
+            generated_run_ids: generate_runs(run_budget),
             generated_dlq_ids: generate_dlqs(2),
             now: self.clock.now(),
         };
@@ -148,30 +150,31 @@ impl WorkflowStore for MemoryStore {
             worker_id: worker_id.to_owned(),
             cause,
             message,
-            backoff_ms: backoff.as_millis() as u64,
+            backoff_ms: duration_ms(backoff),
             now: self.clock.now(),
         };
         apply_mutation(&mut guard, &mutation)
     }
 
-    fn poll_activity_task(
+    fn poll_activity_task_where(
         &self,
         task_queue: &TaskQueue,
         worker_id: &str,
         lease_duration: Duration,
+        wanted: &dyn Fn(&ActivityTask) -> bool,
     ) -> Result<Option<ActivityTask>, ChronicleError> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
         let now = self.clock.now();
-        let Some(token) = pick_activity_task(&guard, task_queue, now) else {
+        let Some(token) = pick_activity_task(&guard, task_queue, now, wanted) else {
             return Ok(None);
         };
         let mutation = WalMutation::PollActivityTask {
             token: token.clone(),
             worker_id: worker_id.to_owned(),
-            lease_duration_ms: lease_duration.as_millis() as u64,
+            lease_duration_ms: duration_ms(lease_duration),
             now,
         };
         apply_mutation(&mut guard, &mutation)?;
@@ -193,7 +196,26 @@ impl WorkflowStore for MemoryStore {
             token: token.clone(),
             worker_id: worker_id.to_owned(),
             details,
-            lease_duration_ms: lease_duration.as_millis() as u64,
+            lease_duration_ms: duration_ms(lease_duration),
+            now: self.clock.now(),
+        };
+        apply_mutation(&mut guard, &mutation)
+    }
+
+    fn renew_activity_lease(
+        &self,
+        token: &TaskToken,
+        worker_id: &str,
+        lease_duration: Duration,
+    ) -> Result<(), ChronicleError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
+        let mutation = WalMutation::RenewActivityLease {
+            token: token.clone(),
+            worker_id: worker_id.to_owned(),
+            lease_duration_ms: duration_ms(lease_duration),
             now: self.clock.now(),
         };
         apply_mutation(&mut guard, &mutation)
@@ -306,7 +328,7 @@ impl WorkflowStore for MemoryStore {
             .write()
             .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
         let now = self.clock.now();
-        let report = count_reclaimable(&guard, now);
+        let report = count_reclaimable(&guard, now, RULES_CURRENT);
         if report.workflow_tasks_reclaimed == 0
             && report.activity_tasks_retried == 0
             && report.activity_tasks_timed_out_terminal == 0
@@ -327,6 +349,15 @@ impl WorkflowStore for MemoryStore {
         limit: usize,
         lease_duration: Duration,
     ) -> Result<Vec<OutboxMessage>, ChronicleError> {
+        self.claim_outbox_batch_where(limit, lease_duration, &|_| true)
+    }
+
+    fn claim_outbox_batch_where(
+        &self,
+        limit: usize,
+        lease_duration: Duration,
+        wanted: &dyn Fn(&OutboxMessage) -> bool,
+    ) -> Result<Vec<OutboxMessage>, ChronicleError> {
         let mut guard = self
             .state
             .write()
@@ -339,6 +370,7 @@ impl WorkflowStore for MemoryStore {
                 m.status == OutboxStatus::Pending
                     && m.next_attempt_at <= now
                     && m.leased_until.is_none_or(|l| l <= now)
+                    && wanted(m)
             })
             .take(limit)
             .map(|m| m.id.clone())
@@ -348,7 +380,7 @@ impl WorkflowStore for MemoryStore {
         }
         let mutation = WalMutation::ClaimOutboxBatch {
             ids: ids.clone(),
-            lease_duration_ms: lease_duration.as_millis() as u64,
+            lease_duration_ms: duration_ms(lease_duration),
             now,
         };
         apply_mutation(&mut guard, &mutation)?;
@@ -489,6 +521,57 @@ impl WorkflowStore for MemoryStore {
             .read()
             .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
         Ok(guard.outbox.values().cloned().collect())
+    }
+
+    fn list_workflows_page(
+        &self,
+        after: Option<&WorkflowId>,
+        limit: usize,
+    ) -> Result<Vec<WorkflowExecutionRecord>, ChronicleError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
+        Ok(guard.workflows_page(after, limit))
+    }
+
+    fn get_history_page(
+        &self,
+        workflow_id: &WorkflowId,
+        run_id: Option<&RunId>,
+        after: Option<EventId>,
+        limit: usize,
+    ) -> Result<Option<(RunId, Vec<HistoryEvent>)>, ChronicleError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
+        Ok(guard.history_page(workflow_id, run_id, after, limit))
+    }
+
+    fn list_dlq_page(
+        &self,
+        include_replayed: bool,
+        after: Option<&DlqEntryId>,
+        limit: usize,
+    ) -> Result<Vec<DlqEntry>, ChronicleError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
+        Ok(guard.dlq_page(include_replayed, after, limit))
+    }
+
+    fn list_outbox_page(
+        &self,
+        after: Option<&OutboxId>,
+        limit: usize,
+    ) -> Result<Vec<OutboxMessage>, ChronicleError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| ChronicleError::Internal("store lock poisoned".into()))?;
+        Ok(guard.outbox_page(after, limit))
     }
 
     fn queue_stats(&self) -> Result<QueueStats, ChronicleError> {

@@ -84,8 +84,14 @@ pub enum ChronicleError {
     #[error("outbox message not found: {0}")]
     OutboxNotFound(OutboxId),
 
+    #[error("outbox message is not dead-lettered: {0}")]
+    OutboxNotDeadLettered(OutboxId),
+
     #[error("DLQ entry not found: {0}")]
     DlqEntryNotFound(DlqEntryId),
+
+    #[error("DLQ entry was already redriven: {0}")]
+    DlqEntryAlreadyRedriven(DlqEntryId),
 
     #[error("non-determinism detected: {0}")]
     NonDeterminism(#[from] NonDeterminismError),

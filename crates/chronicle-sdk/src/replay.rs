@@ -1,11 +1,16 @@
 use crate::prng::DeterministicPrng;
-use chrono::{DateTime, Utc};
 use chronicle_core::{
     Command, CommandSeq, EventId, EventPayload, HistoryEvent, NonDeterminismError, OutboxId,
     RetryPolicy, RunId, TaskQueue, WorkflowId,
 };
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use std::task::{Context, Waker};
+
+/// Sequence number of commands that take no part in the ordering of commands. Ordinary commands
+/// are numbered from 1.
+pub(crate) const UNSEQUENCED: CommandSeq = CommandSeq(0);
 
 #[derive(Debug, Clone)]
 pub enum ActivityOutcome {
@@ -100,14 +105,14 @@ pub struct ReplayIndex {
     pub signals: VecDeque<(EventId, String, Value)>,
     pub cancel_requested: bool,
     pub max_recorded_seq: u64,
+    /// Details of markers recorded without a sequence number, by marker name.
+    pub unsequenced_markers: BTreeMap<String, Value>,
 }
 
 impl ReplayIndex {
-    pub fn build(
-        workflow_id: WorkflowId,
-        run_id: RunId,
-        history: &[HistoryEvent],
-    ) -> Self {
+    /// Indexes the commands recorded in `history`. Everything the workflow can observe about them
+    /// is still hidden; [`ReplayState::begin_turn`] reveals it turn by turn.
+    pub fn build(workflow_id: WorkflowId, run_id: RunId, history: &[HistoryEvent]) -> Self {
         let mut index = Self {
             workflow_id,
             run_id,
@@ -121,6 +126,7 @@ impl ReplayIndex {
             signals: VecDeque::new(),
             cancel_requested: false,
             max_recorded_seq: 0,
+            unsequenced_markers: BTreeMap::new(),
         };
 
         for ev in history {
@@ -138,9 +144,6 @@ impl ReplayIndex {
                     index.seed = *seed;
                     index.workflow_time = ev.timestamp;
                 }
-                EventPayload::WorkflowTaskStarted { .. } => {
-                    index.workflow_time = ev.timestamp;
-                }
                 EventPayload::ActivityTaskScheduled {
                     seq, activity_type, ..
                 } => {
@@ -155,49 +158,6 @@ impl ReplayIndex {
                         },
                     );
                 }
-                EventPayload::ActivityTaskCompleted {
-                    scheduled_event_id,
-                    output,
-                } => {
-                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
-                        && let Some(RecordedCommand::Activity { outcome, .. }) =
-                            index.commands_by_seq.get_mut(&seq)
-                    {
-                        *outcome = ActivityOutcome::Completed(output.clone());
-                    }
-                }
-                EventPayload::ActivityTaskFailed {
-                    scheduled_event_id,
-                    error_type,
-                    message,
-                    terminal: true,
-                    ..
-                } => {
-                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
-                        && let Some(RecordedCommand::Activity { outcome, .. }) =
-                            index.commands_by_seq.get_mut(&seq)
-                    {
-                        *outcome = ActivityOutcome::Failed {
-                            error_type: error_type.clone(),
-                            message: message.clone(),
-                        };
-                    }
-                }
-                EventPayload::ActivityTaskTimedOut {
-                    scheduled_event_id,
-                    timeout_type,
-                    terminal: true,
-                    ..
-                } => {
-                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
-                        && let Some(RecordedCommand::Activity { outcome, .. }) =
-                            index.commands_by_seq.get_mut(&seq)
-                    {
-                        *outcome = ActivityOutcome::TimedOut {
-                            timeout_type: format!("{timeout_type:?}"),
-                        };
-                    }
-                }
                 EventPayload::TimerStarted { seq, timer_id, .. } => {
                     index.max_recorded_seq = index.max_recorded_seq.max(seq.get());
                     index.event_id_to_seq.insert(ev.event_id, *seq);
@@ -210,34 +170,6 @@ impl ReplayIndex {
                         },
                     );
                 }
-                EventPayload::TimerFired {
-                    started_event_id, ..
-                } => {
-                    if let Some(seq) = index.event_id_to_seq.get(started_event_id).copied()
-                        && let Some(RecordedCommand::Timer { outcome, .. }) =
-                            index.commands_by_seq.get_mut(&seq)
-                    {
-                        *outcome = TimerOutcome::Fired;
-                    }
-                }
-                EventPayload::TimerCanceled {
-                    started_event_id, ..
-                } => {
-                    if let Some(seq) = index.event_id_to_seq.get(started_event_id).copied()
-                        && let Some(RecordedCommand::Timer { outcome, .. }) =
-                            index.commands_by_seq.get_mut(&seq)
-                    {
-                        *outcome = TimerOutcome::Canceled;
-                    }
-                }
-                EventPayload::SignalReceived {
-                    signal_name,
-                    payload,
-                } => {
-                    index
-                        .signals
-                        .push_back((ev.event_id, signal_name.clone(), payload.clone()));
-                }
                 EventPayload::SideEffectRecorded { seq, payload } => {
                     index.max_recorded_seq = index.max_recorded_seq.max(seq.get());
                     index.commands_by_seq.insert(
@@ -246,6 +178,15 @@ impl ReplayIndex {
                             payload: payload.clone(),
                         },
                     );
+                }
+                EventPayload::MarkerRecorded {
+                    seq: UNSEQUENCED,
+                    marker_name,
+                    details,
+                } => {
+                    index
+                        .unsequenced_markers
+                        .insert(marker_name.clone(), details.clone());
                 }
                 EventPayload::MarkerRecorded {
                     seq,
@@ -305,6 +246,92 @@ impl ReplayIndex {
                         },
                     );
                 }
+                _ => {}
+            }
+        }
+
+        index
+    }
+
+    /// Reveals `events` to the workflow: outcomes, signals, cancellation and the passing of time.
+    fn reveal(&mut self, events: &[HistoryEvent]) {
+        let index = self;
+        for ev in events {
+            match &ev.payload {
+                EventPayload::WorkflowTaskStarted { .. } => {
+                    index.workflow_time = ev.timestamp;
+                }
+                EventPayload::ActivityTaskCompleted {
+                    scheduled_event_id,
+                    output,
+                } => {
+                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
+                        && let Some(RecordedCommand::Activity { outcome, .. }) =
+                            index.commands_by_seq.get_mut(&seq)
+                    {
+                        *outcome = ActivityOutcome::Completed(output.clone());
+                    }
+                }
+                EventPayload::ActivityTaskFailed {
+                    scheduled_event_id,
+                    error_type,
+                    message,
+                    terminal: true,
+                    ..
+                } => {
+                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
+                        && let Some(RecordedCommand::Activity { outcome, .. }) =
+                            index.commands_by_seq.get_mut(&seq)
+                    {
+                        *outcome = ActivityOutcome::Failed {
+                            error_type: error_type.clone(),
+                            message: message.clone(),
+                        };
+                    }
+                }
+                EventPayload::ActivityTaskTimedOut {
+                    scheduled_event_id,
+                    timeout_type,
+                    terminal: true,
+                    ..
+                } => {
+                    if let Some(seq) = index.event_id_to_seq.get(scheduled_event_id).copied()
+                        && let Some(RecordedCommand::Activity { outcome, .. }) =
+                            index.commands_by_seq.get_mut(&seq)
+                    {
+                        *outcome = ActivityOutcome::TimedOut {
+                            timeout_type: format!("{timeout_type:?}"),
+                        };
+                    }
+                }
+                EventPayload::TimerFired {
+                    started_event_id, ..
+                } => {
+                    if let Some(seq) = index.event_id_to_seq.get(started_event_id).copied()
+                        && let Some(RecordedCommand::Timer { outcome, .. }) =
+                            index.commands_by_seq.get_mut(&seq)
+                    {
+                        *outcome = TimerOutcome::Fired;
+                    }
+                }
+                EventPayload::TimerCanceled {
+                    started_event_id, ..
+                } => {
+                    if let Some(seq) = index.event_id_to_seq.get(started_event_id).copied()
+                        && let Some(RecordedCommand::Timer { outcome, .. }) =
+                            index.commands_by_seq.get_mut(&seq)
+                    {
+                        *outcome = TimerOutcome::Canceled;
+                    }
+                }
+                EventPayload::SignalReceived {
+                    signal_name,
+                    payload,
+                } => {
+                    index
+                        .signals
+                        .push_back((ev.event_id, signal_name.clone(), payload.clone()));
+                }
                 EventPayload::ChildWorkflowCompleted {
                     started_event_id,
                     output,
@@ -339,8 +366,6 @@ impl ReplayIndex {
                 _ => {}
             }
         }
-
-        index
     }
 }
 
@@ -353,6 +378,15 @@ pub struct ReplayState {
     pub prng: DeterministicPrng,
     pub consumed_signal_ids: Vec<EventId>,
     pub continued_as_new: bool,
+    /// Whether the turn being executed was already completed when the history was recorded.
+    pub in_past_turn: bool,
+    /// Whether further turns follow the one being executed.
+    pub before_last_turn: bool,
+    /// Versions handed out by `get_version` during this execution, by change ID.
+    pub versions: BTreeMap<String, u32>,
+    /// Number of keys handed out by `idempotency_key` during this execution.
+    pub idempotency_keys: u64,
+    wakers: Vec<Waker>,
 }
 
 impl ReplayState {
@@ -366,7 +400,26 @@ impl ReplayState {
             prng: DeterministicPrng::new(seed),
             consumed_signal_ids: Vec::new(),
             continued_as_new: false,
+            in_past_turn: false,
+            before_last_turn: false,
+            versions: BTreeMap::new(),
+            idempotency_keys: 0,
+            wakers: Vec::new(),
         }
+    }
+
+    /// Starts the next turn, revealing the events that arrived since the previous one. Returns the
+    /// wakers of all futures left pending, which must be woken so that combinators poll them again.
+    #[must_use]
+    pub fn begin_turn(&mut self, events: &[HistoryEvent], in_past_turn: bool) -> Vec<Waker> {
+        self.index.reveal(events);
+        self.in_past_turn = in_past_turn;
+        std::mem::take(&mut self.wakers)
+    }
+
+    /// Registers a future that stays pending until a later turn.
+    pub fn wake_next_turn(&mut self, cx: &Context<'_>) {
+        self.wakers.push(cx.waker().clone());
     }
 
     pub fn alloc_seq(&mut self) -> CommandSeq {
@@ -376,7 +429,7 @@ impl ReplayState {
     }
 
     pub fn is_replaying(&self) -> bool {
-        self.next_seq <= self.index.max_recorded_seq
+        self.before_last_turn || self.next_seq <= self.index.max_recorded_seq
     }
 
     pub fn record_non_determinism(
@@ -401,7 +454,9 @@ impl ReplayState {
             .index
             .signals
             .iter()
-            .find(|(ev_id, name, _)| name == signal_name && !self.consumed_signal_ids.contains(ev_id))
+            .find(|(ev_id, name, _)| {
+                name == signal_name && !self.consumed_signal_ids.contains(ev_id)
+            })
             .map(|(ev_id, _, payload)| (*ev_id, payload.clone()));
         if let Some((ev_id, payload)) = found {
             self.consumed_signal_ids.push(ev_id);
@@ -409,6 +464,30 @@ impl ReplayState {
         } else {
             None
         }
+    }
+
+    /// Whether a timer called `timer_id` is running, given what the current turn has done so far.
+    pub fn has_running_timer(&self, timer_id: &str) -> bool {
+        let recorded = self.index.commands_by_seq.values().filter(|rec| {
+            matches!(
+                rec,
+                RecordedCommand::Timer { timer_id: id, outcome: TimerOutcome::Pending, .. }
+                    if id == timer_id
+            )
+        });
+        let count = |matches: fn(&Command) -> Option<&String>| {
+            let ids = self.pending_commands.iter().filter_map(matches);
+            ids.filter(|id| *id == timer_id).count()
+        };
+        let started = count(|cmd| match cmd {
+            Command::StartTimer { timer_id, .. } => Some(timer_id),
+            _ => None,
+        });
+        let canceled = count(|cmd| match cmd {
+            Command::CancelTimer { timer_id } => Some(timer_id),
+            _ => None,
+        });
+        recorded.count() + started > canceled
     }
 
     pub fn push_command(&mut self, command: Command) {

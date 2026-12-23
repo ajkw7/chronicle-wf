@@ -1,6 +1,7 @@
+use crate::engine::stop_requested;
 use chronicle_core::{ChronicleError, OutboxMessage, RetryPolicy};
 use chronicle_storage::WorkflowStore;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -9,6 +10,17 @@ use tracing::{info, warn};
 /// Downstream delivery target for the transactional outbox relay.
 pub trait OutboxSink: Send + Sync {
     fn deliver<'a>(&'a self, msg: &'a OutboxMessage) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Number of lanes. The relay serves each lane on its own, so that a slow or failing
+    /// destination only holds up the messages of its own lane.
+    fn lanes(&self) -> usize {
+        1
+    }
+
+    /// The lane `msg` belongs to, below [`Self::lanes`].
+    fn lane_of(&self, _msg: &OutboxMessage) -> usize {
+        0
+    }
 }
 
 /// In-memory sink with optional programmable failure injection for testing retries and DLQ.
@@ -30,10 +42,7 @@ impl InMemoryOutboxSink {
     }
 
     pub fn delivered(&self) -> Vec<OutboxMessage> {
-        self.delivered
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.delivered.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -127,44 +136,68 @@ impl OutboxRelay {
         }
     }
 
+    /// Claims and delivers one batch per lane.
     pub async fn tick_once(&self) -> Result<RelayTickReport, ChronicleError> {
-        let batch = self
-            .store
-            .claim_outbox_batch(self.config.batch_size, self.config.lease_duration)?;
+        let lanes = (0..self.sink.lanes()).map(|lane| self.tick_lane(lane));
+        let mut total = RelayTickReport::default();
+        for report in join_all(lanes).await {
+            let report = report?;
+            total.claimed += report.claimed;
+            total.dispatched += report.dispatched;
+            total.failed += report.failed;
+        }
+        Ok(total)
+    }
+
+    async fn tick_lane(&self, lane: usize) -> Result<RelayTickReport, ChronicleError> {
+        let batch = self.store.claim_outbox_batch_where(
+            self.config.batch_size,
+            self.config.lease_duration,
+            &|msg| self.sink.lane_of(msg) == lane,
+        )?;
         let mut report = RelayTickReport {
             claimed: batch.len(),
-            dispatched: 0,
-            failed: 0,
+            ..RelayTickReport::default()
         };
-        for msg in batch {
-            match self.sink.deliver(&msg).await {
-                Ok(()) => {
-                    self.store.mark_outbox_dispatched(&msg.id)?;
-                    report.dispatched += 1;
-                }
-                Err(err) => {
-                    warn!(outbox_id = %msg.id, error = %err, "outbox delivery failed");
-                    self.store
-                        .fail_outbox_message(&msg.id, err, &self.config.retry_policy)?;
-                    report.failed += 1;
-                }
+        // All at once: the lease of the last message must not run out while the others are sent.
+        for delivered in join_all(batch.iter().map(|msg| self.deliver_one(msg))).await {
+            if delivered? {
+                report.dispatched += 1;
+            } else {
+                report.failed += 1;
             }
         }
         Ok(report)
     }
 
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+    /// Delivers `msg` and records the outcome. Returns whether it was delivered.
+    async fn deliver_one(&self, msg: &OutboxMessage) -> Result<bool, ChronicleError> {
+        match self.sink.deliver(msg).await {
+            Ok(()) => {
+                self.store.mark_outbox_dispatched(&msg.id)?;
+                Ok(true)
+            }
+            Err(err) => {
+                warn!(outbox_id = %msg.id, error = %err, "outbox delivery failed");
+                self.store
+                    .fail_outbox_message(&msg.id, err, &self.config.retry_policy)?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        let lanes = (0..self.sink.lanes()).map(|lane| self.run_lane(lane, shutdown.clone()));
+        join_all(lanes).await;
+    }
+
+    async fn run_lane(&self, lane: usize, mut shutdown: watch::Receiver<bool>) {
         loop {
-            if let Err(err) = self.tick_once().await {
+            if let Err(err) = self.tick_lane(lane).await {
                 warn!(%err, "outbox relay tick error");
             }
-            tokio::select! {
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
+            if stop_requested(&mut shutdown, self.config.poll_interval).await {
+                break;
             }
         }
     }

@@ -9,8 +9,8 @@ use chronicle_engine::{
     Worker, WorkerConfig, WorkflowClient, WorkflowRegistry,
 };
 use chronicle_sdk::{
-    ActivityContext, ActivityOptions, ChildWorkflowOptions, HistoryReplayer, Saga,
-    WorkflowContext, select_first,
+    ActivityContext, ActivityOptions, ChildWorkflowOptions, HistoryReplayer, Saga, WorkflowContext,
+    select_first,
 };
 use chronicle_storage::{MemoryStore, WalStore, WorkflowStore};
 use futures_util::future::Either;
@@ -160,14 +160,27 @@ async fn durable_timer_and_signal_race_both_branches() {
         .unwrap();
     worker.poll_and_process_one_workflow_task().unwrap();
     client
-        .signal_workflow(&WorkflowId::from("race-sig"), "approve", json!({"by": "bob"}))
+        .signal_workflow(
+            &WorkflowId::from("race-sig"),
+            "approve",
+            json!({"by": "bob"}),
+        )
         .unwrap();
     pump(std::slice::from_ref(&worker), &sched, &clock, 8).await;
-    let exec1 = store.get_workflow(&WorkflowId::from("race-sig")).unwrap().unwrap();
+    let exec1 = store
+        .get_workflow(&WorkflowId::from("race-sig"))
+        .unwrap()
+        .unwrap();
     assert_eq!(exec1.status, WorkflowStatus::Completed);
     assert_eq!(exec1.output.unwrap()["winner"], "signal");
-    let h1 = store.get_history(&WorkflowId::from("race-sig")).unwrap().unwrap();
-    assert!(h1.iter().any(|e| matches!(e.payload, EventPayload::TimerCanceled { .. })));
+    let h1 = store
+        .get_history(&WorkflowId::from("race-sig"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        h1.iter()
+            .any(|e| matches!(e.payload, EventPayload::TimerCanceled { .. }))
+    );
 
     // Branch 2: 24-hour timer fires instantaneously when clock advances.
     client
@@ -176,7 +189,10 @@ async fn durable_timer_and_signal_race_both_branches() {
     worker.poll_and_process_one_workflow_task().unwrap();
     clock.advance(Duration::from_secs(86_400));
     pump(&[worker], &sched, &clock, 8).await;
-    let exec2 = store.get_workflow(&WorkflowId::from("race-tmr")).unwrap().unwrap();
+    let exec2 = store
+        .get_workflow(&WorkflowId::from("race-tmr"))
+        .unwrap()
+        .unwrap();
     assert_eq!(exec2.status, WorkflowStatus::Completed);
     assert_eq!(exec2.output.unwrap()["winner"], "timer");
 }
@@ -191,11 +207,14 @@ async fn wal_crash_recovery_resumes_without_rerunning_completed_activity() {
     let s2 = Arc::clone(&step2_runs);
 
     let mut wf_reg = WorkflowRegistry::new();
-    wf_reg.register("two_step", |ctx: WorkflowContext, _input: Value| async move {
-        let a = ctx.activity("step1", json!({})).await?;
-        let b = ctx.activity("step2", json!({ "from_a": a })).await?;
-        Ok(b)
-    });
+    wf_reg.register(
+        "two_step",
+        |ctx: WorkflowContext, _input: Value| async move {
+            let a = ctx.activity("step1", json!({})).await?;
+            let b = ctx.activity("step2", json!({ "from_a": a })).await?;
+            Ok(b)
+        },
+    );
     let wf_reg = Arc::new(wf_reg);
 
     let mut act_reg = ActivityRegistry::new();
@@ -217,7 +236,8 @@ async fn wal_crash_recovery_resumes_without_rerunning_completed_activity() {
 
     let wf_id = WorkflowId::from("crash-wf");
     {
-        let store: Arc<dyn WorkflowStore> = Arc::new(WalStore::open(dir.path(), clock.arc()).unwrap());
+        let store: Arc<dyn WorkflowStore> =
+            Arc::new(WalStore::open(dir.path(), clock.arc()).unwrap());
         store
             .start_workflow(start_req("crash-wf", "two_step", "main", json!({})))
             .unwrap();
@@ -257,23 +277,26 @@ async fn saga_lifo_compensations_and_dlq_on_terminal_failure() {
     let co2 = Arc::clone(&comp_order);
 
     let mut wf_reg = WorkflowRegistry::new();
-    wf_reg.register("saga_wf", |ctx: WorkflowContext, _input: Value| async move {
-        let mut saga = Saga::new(ctx.clone());
-        ctx.activity("op_a", json!({})).await?;
-        saga.add_compensation("undo_a", "undo_a", json!({}))?;
-        ctx.activity("op_b", json!({})).await?;
-        saga.add_compensation("undo_b", "undo_b", json!({}))?;
-        let no_retry = RetryPolicy::no_retry();
-        let opts = ActivityOptions::new("op_c_fail", json!({})).retry_policy(no_retry);
-        if ctx.activity_with_options(opts).await.is_err() {
-            let report = saga.compensate().await;
-            return Err(WorkflowError::new(
-                "SagaRolledBack",
-                format!("compensated={}", report.executed.len()),
-            ));
-        }
-        Ok(json!({ "ok": true }))
-    });
+    wf_reg.register(
+        "saga_wf",
+        |ctx: WorkflowContext, _input: Value| async move {
+            let mut saga = Saga::new(ctx.clone());
+            ctx.activity("op_a", json!({})).await?;
+            saga.add_compensation("undo_a", "undo_a", json!({}))?;
+            ctx.activity("op_b", json!({})).await?;
+            saga.add_compensation("undo_b", "undo_b", json!({}))?;
+            let no_retry = RetryPolicy::no_retry();
+            let opts = ActivityOptions::new("op_c_fail", json!({})).retry_policy(no_retry);
+            if ctx.activity_with_options(opts).await.is_err() {
+                let report = saga.compensate().await;
+                return Err(WorkflowError::new(
+                    "SagaRolledBack",
+                    format!("compensated={}", report.executed.len()),
+                ));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    );
     let mut act_reg = ActivityRegistry::new();
     act_reg.register("op_a", |_c, _| async { Ok(json!(1)) });
     act_reg.register("op_b", |_c, _| async { Ok(json!(2)) });
@@ -308,7 +331,10 @@ async fn saga_lifo_compensations_and_dlq_on_terminal_failure() {
 
     pump(&[worker], &sched, &clock, 32).await;
 
-    let exec = store.get_workflow(&WorkflowId::from("saga-1")).unwrap().unwrap();
+    let exec = store
+        .get_workflow(&WorkflowId::from("saga-1"))
+        .unwrap()
+        .unwrap();
     assert_eq!(exec.status, WorkflowStatus::Failed);
     // Strict LIFO order: undo_b runs before undo_a.
     assert_eq!(*comp_order.lock().unwrap(), vec!["undo_b", "undo_a"]);
@@ -323,10 +349,13 @@ async fn transactional_outbox_retry_dlq_and_redrive() {
     let clock = ManualClock::epoch();
     let store: Arc<dyn WorkflowStore> = Arc::new(MemoryStore::new(clock.arc()));
     let mut wf_reg = WorkflowRegistry::new();
-    wf_reg.register("outbox_wf", |ctx: WorkflowContext, _input: Value| async move {
-        ctx.emit_outbox("events", "k1", json!({ "hello": "world" }))?;
-        Ok(json!({ "done": true }))
-    });
+    wf_reg.register(
+        "outbox_wf",
+        |ctx: WorkflowContext, _input: Value| async move {
+            ctx.emit_outbox("events", "k1", json!({ "hello": "world" }))?;
+            Ok(json!({ "done": true }))
+        },
+    );
     let worker = Worker::new(
         Arc::clone(&store),
         Arc::new(wf_reg),
@@ -362,7 +391,10 @@ async fn transactional_outbox_retry_dlq_and_redrive() {
     // Attempt 1 fails -> retried after backoff.
     let r1 = relay.tick_once().await.unwrap();
     assert_eq!(r1.failed, 1);
-    assert_eq!(store.list_outbox().unwrap()[0].status, OutboxStatus::Pending);
+    assert_eq!(
+        store.list_outbox().unwrap()[0].status,
+        OutboxStatus::Pending
+    );
 
     // Attempt 2 fails -> dead-lettered into DLQ.
     clock.advance(Duration::from_millis(200));
@@ -393,7 +425,11 @@ async fn activity_lease_timeout_reclamation_and_child_workflow() {
     let mut wf_reg = WorkflowRegistry::new();
     wf_reg.register("parent", |ctx: WorkflowContext, _input: Value| async move {
         let res = ctx
-            .child_workflow(ChildWorkflowOptions::new("child-1", "child", json!({ "n": 21 })))
+            .child_workflow(ChildWorkflowOptions::new(
+                "child-1",
+                "child",
+                json!({ "n": 21 }),
+            ))
             .await?;
         Ok(json!({ "child_result": res }))
     });
@@ -412,27 +448,33 @@ async fn activity_lease_timeout_reclamation_and_child_workflow() {
         .start_workflow(start_req("parent-1", "parent", "main", json!({})))
         .unwrap();
     pump(&[worker], &sched, &clock, 16).await;
-    let exec = store.get_workflow(&WorkflowId::from("parent-1")).unwrap().unwrap();
+    let exec = store
+        .get_workflow(&WorkflowId::from("parent-1"))
+        .unwrap()
+        .unwrap();
     assert_eq!(exec.status, WorkflowStatus::Completed);
     assert_eq!(exec.output.unwrap()["child_result"], 42);
 
     // Verify expired activity lease gets reclaimed and retried.
     let mut wf_reg2 = WorkflowRegistry::new();
-    wf_reg2.register("slow_wf", |ctx: WorkflowContext, _input: Value| async move {
-        ctx.activity_with_options(
-            ActivityOptions::new("slow", json!({}))
-                .start_to_close_timeout(Duration::from_secs(5))
-                .retry_policy(RetryPolicy {
-                    initial_interval_ms: 0,
-                    backoff_coefficient: 1.0,
-                    maximum_interval_ms: 0,
-                    maximum_attempts: 2,
-                    non_retryable_errors: Vec::new(),
-                    jitter_ratio: 0.0,
-                }),
-        )
-        .await
-    });
+    wf_reg2.register(
+        "slow_wf",
+        |ctx: WorkflowContext, _input: Value| async move {
+            ctx.activity_with_options(
+                ActivityOptions::new("slow", json!({}))
+                    .start_to_close_timeout(Duration::from_secs(5))
+                    .retry_policy(RetryPolicy {
+                        initial_interval_ms: 0,
+                        backoff_coefficient: 1.0,
+                        maximum_interval_ms: 0,
+                        maximum_attempts: 2,
+                        non_retryable_errors: Vec::new(),
+                        jitter_ratio: 0.0,
+                    }),
+            )
+            .await
+        },
+    );
     let worker2 = Worker::new(
         Arc::clone(&store),
         Arc::new(wf_reg2),
@@ -444,7 +486,11 @@ async fn activity_lease_timeout_reclamation_and_child_workflow() {
         .unwrap();
     worker2.poll_and_process_one_workflow_task().unwrap();
     let polled = store
-        .poll_activity_task(&TaskQueue::from("slow_q"), "dead-worker", Duration::from_secs(5))
+        .poll_activity_task(
+            &TaskQueue::from("slow_q"),
+            "dead-worker",
+            Duration::from_secs(5),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(polled.attempt, 1);
@@ -454,7 +500,11 @@ async fn activity_lease_timeout_reclamation_and_child_workflow() {
     assert_eq!(reclaimed.activity_tasks_retried, 1);
 
     let retried = store
-        .poll_activity_task(&TaskQueue::from("slow_q"), "alive-worker", Duration::from_secs(5))
+        .poll_activity_task(
+            &TaskQueue::from("slow_q"),
+            "alive-worker",
+            Duration::from_secs(5),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(retried.attempt, 2);
@@ -485,7 +535,39 @@ async fn continue_as_new_chains_fresh_run() {
         .unwrap();
     pump(&[worker], &sched, &clock, 16).await;
 
-    let exec = store.get_workflow(&WorkflowId::from("cnt-1")).unwrap().unwrap();
+    let exec = store
+        .get_workflow(&WorkflowId::from("cnt-1"))
+        .unwrap()
+        .unwrap();
     assert_eq!(exec.status, WorkflowStatus::Completed);
     assert_eq!(exec.output.unwrap()["final_count"], 2);
+}
+
+#[tokio::test]
+async fn a_result_can_be_awaited_without_a_deadline() {
+    let clock = ManualClock::epoch();
+    let store: Arc<dyn WorkflowStore> = Arc::new(MemoryStore::new(clock.arc()));
+    let mut wf_reg = WorkflowRegistry::new();
+    wf_reg.register("t", |_: WorkflowContext, _: Value| async move {
+        Ok(json!("done"))
+    });
+    let worker = Worker::new(
+        Arc::clone(&store),
+        Arc::new(wf_reg),
+        Arc::new(ActivityRegistry::new()),
+        WorkerConfig::new("w1", "main"),
+    );
+    let client = WorkflowClient::new(Arc::clone(&store));
+    let id = WorkflowId::from("wf");
+    store
+        .start_workflow(start_req("wf", "t", "main", json!({})))
+        .unwrap();
+
+    // Polled in this order, so the workflow is still running when the wait begins.
+    let (result, worked) = tokio::join!(
+        client.await_workflow_result(&id, Duration::ZERO, Duration::MAX),
+        async { worker.poll_and_process_one_workflow_task().unwrap() },
+    );
+    assert!(worked);
+    assert_eq!(result.unwrap().output, Some(json!("done")));
 }

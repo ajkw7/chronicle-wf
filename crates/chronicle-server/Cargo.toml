@@ -18,3 +18,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 chronicle-storage.workspace = true
+tempfile.workspace = true

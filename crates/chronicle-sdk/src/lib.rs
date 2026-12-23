@@ -7,8 +7,9 @@ pub mod saga;
 
 pub use activity::{ActivityContext, ActivityHandler, HeartbeatFn};
 pub use context::{
-    ActivityFuture, ActivityOptions, ChildWorkflowFuture, ChildWorkflowOptions, SignalFuture,
-    TimerFuture, WorkflowContext, join_all_deterministic, select_first,
+    ActivityFuture, ActivityOptions, CancelFuture, ChildWorkflowFuture, ChildWorkflowOptions,
+    DEFAULT_VERSION, SignalFuture, TimerFuture, WorkflowContext, join_all_deterministic,
+    select_first,
 };
 pub use driver::{HistoryReplayer, ReplayDriver, TurnOutcome, WorkflowDefinition};
 pub use prng::DeterministicPrng;

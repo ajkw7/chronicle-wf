@@ -105,8 +105,9 @@ impl Saga {
             let futs: Vec<_> = specs
                 .iter()
                 .map(|spec| {
-                    let mut opts = ActivityOptions::new(spec.activity_type.clone(), spec.input.clone())
-                        .retry_policy(spec.retry_policy.clone());
+                    let mut opts =
+                        ActivityOptions::new(spec.activity_type.clone(), spec.input.clone())
+                            .retry_policy(spec.retry_policy.clone());
                     if let Some(q) = &spec.task_queue {
                         opts = opts.task_queue(q.clone());
                     }

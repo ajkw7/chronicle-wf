@@ -1,5 +1,7 @@
 use crate::events::ParentRef;
-use crate::ids::{DlqEntryId, EventId, OutboxId, RunId, TaskQueue, TaskToken, WorkflowId, WorkflowIdReusePolicy};
+use crate::ids::{
+    DlqEntryId, EventId, OutboxId, RunId, TaskQueue, TaskToken, WorkflowId, WorkflowIdReusePolicy,
+};
 use crate::retry::RetryPolicy;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -71,10 +73,19 @@ pub struct WorkflowTask {
     pub scheduled_event_id: EventId,
     pub started_event_id: Option<EventId>,
     pub attempt: u32,
+    /// Attempts that were not allowed to close the run, because a signal or cancellation had arrived
+    /// meanwhile.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_closes: u32,
     pub created_at: DateTime<Utc>,
     pub visible_at: DateTime<Utc>,
     pub leased_by: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Fields left out when zero keep snapshots the same as those of earlier versions.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +105,9 @@ pub struct ActivityTask {
     pub leased_by: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub schedule_to_close_deadline: Option<DateTime<Utc>>,
+    /// When the current attempt was handed to a worker; `start_to_close_timeout_ms` counts from it.
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
     pub start_to_close_timeout_ms: Option<u64>,
     pub heartbeat_timeout_ms: Option<u64>,
     pub last_heartbeat_at: Option<DateTime<Utc>>,

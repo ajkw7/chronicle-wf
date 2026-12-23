@@ -1,12 +1,21 @@
+use crate::engine::stop_requested;
 use crate::registry::{ActivityRegistry, WorkflowRegistry};
 use chronicle_core::{
-    ActivityError, ChronicleError, EventPayload, TaskQueue, WorkflowTaskFailureCause,
+    ActivityError, ActivityTask, ChronicleError, EventPayload, TaskQueue, WorkflowTask,
+    WorkflowTaskFailureCause,
 };
 use chronicle_sdk::{ActivityContext, HeartbeatFn, ReplayDriver, TurnOutcome};
 use chronicle_storage::WorkflowStore;
-use std::sync::Arc;
+use serde_json::Value;
+use std::any::Any;
+use std::collections::HashSet;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone)]
@@ -15,7 +24,11 @@ pub struct WorkerConfig {
     pub task_queue: TaskQueue,
     pub poll_interval: Duration,
     pub lease_duration: Duration,
+    /// Delay before a failed workflow task is retried. It doubles with every further failure.
     pub workflow_task_backoff: Duration,
+    /// Upper limit for that delay. The task is retried until it succeeds, so that a corrected
+    /// workflow picks up where the broken one got stuck.
+    pub workflow_task_max_backoff: Duration,
 }
 
 impl WorkerConfig {
@@ -26,8 +39,15 @@ impl WorkerConfig {
             poll_interval: Duration::from_millis(15),
             lease_duration: Duration::from_secs(30),
             workflow_task_backoff: Duration::from_millis(50),
+            workflow_task_max_backoff: Duration::from_secs(60),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TaskKind {
+    Workflow,
+    Activity,
 }
 
 #[derive(Clone)]
@@ -36,6 +56,8 @@ pub struct Worker {
     workflows: Arc<WorkflowRegistry>,
     activities: Arc<ActivityRegistry>,
     config: WorkerConfig,
+    /// Activity types left to other workers, each of which has been logged.
+    unknown_activities: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Worker {
@@ -50,6 +72,7 @@ impl Worker {
             workflows,
             activities,
             config,
+            unknown_activities: Arc::default(),
         }
     }
 
@@ -79,12 +102,10 @@ impl Worker {
             .unwrap_or_default();
 
         let Some(definition) = self.workflows.get(&workflow_type) else {
-            self.store.fail_workflow_task(
-                &task.token,
-                &self.config.worker_id,
+            self.fail_workflow_task(
+                &task,
                 WorkflowTaskFailureCause::UnhandledError,
                 format!("workflow type not registered: {workflow_type}"),
-                self.config.workflow_task_backoff,
             )?;
             return Ok(true);
         };
@@ -97,56 +118,93 @@ impl Worker {
             "executing workflow replay turn"
         );
 
-        match ReplayDriver::execute_turn(&definition, task.workflow_id, task.run_id, &history) {
-            TurnOutcome::Commands(commands) => {
-                self.store.complete_workflow_task(
-                    &task.token,
-                    &self.config.worker_id,
-                    commands,
-                )?;
+        let turn = catch_unwind(AssertUnwindSafe(|| {
+            let (workflow_id, run_id) = (task.workflow_id.clone(), task.run_id.clone());
+            ReplayDriver::execute_turn(&definition, workflow_id, run_id, &history)
+        }));
+        match turn {
+            Err(panic) => {
+                let message = format!("workflow panicked: {}", panic_message(&*panic));
+                warn!(worker_id = %self.config.worker_id, %workflow_type, "{message}");
+                self.fail_workflow_task(&task, WorkflowTaskFailureCause::UnhandledError, message)?;
             }
-            TurnOutcome::NonDeterminism(err) => {
+            Ok(TurnOutcome::Commands(commands)) => {
+                self.store
+                    .complete_workflow_task(&task.token, &self.config.worker_id, commands)?;
+            }
+            Ok(TurnOutcome::NonDeterminism(err)) => {
                 warn!(
                     worker_id = %self.config.worker_id,
                     error = %err,
                     "workflow non-determinism detected"
                 );
-                self.store.fail_workflow_task(
-                    &task.token,
-                    &self.config.worker_id,
+                self.fail_workflow_task(
+                    &task,
                     WorkflowTaskFailureCause::NonDeterminism,
                     err.to_string(),
-                    self.config.workflow_task_backoff,
                 )?;
             }
         }
         Ok(true)
     }
 
+    fn fail_workflow_task(
+        &self,
+        task: &WorkflowTask,
+        cause: WorkflowTaskFailureCause,
+        message: String,
+    ) -> Result<(), ChronicleError> {
+        // Attempts that only missed a signal did not fail.
+        let failures = task.attempt.saturating_sub(task.rejected_closes);
+        let factor = 2u32.saturating_pow(failures.saturating_sub(1));
+        let backoff = self
+            .config
+            .workflow_task_backoff
+            .saturating_mul(factor)
+            .min(self.config.workflow_task_max_backoff);
+        let worker_id = &self.config.worker_id;
+        self.store
+            .fail_workflow_task(&task.token, worker_id, cause, message, backoff)
+    }
+
+    fn knows_activity(&self, task: &ActivityTask) -> bool {
+        let activity_type = &task.activity_type;
+        if self.activities.get(activity_type).is_some() {
+            return true;
+        }
+        let mut unknown = self
+            .unknown_activities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !unknown.contains(activity_type) {
+            unknown.insert(activity_type.clone());
+            warn!(
+                worker_id = %self.config.worker_id,
+                %activity_type,
+                "activity type not registered; leaving its tasks to other workers"
+            );
+        }
+        false
+    }
+
     /// Polls and processes a single activity task, returning `true` if a task was processed.
+    /// Tasks of types that this worker does not know stay in the queue for one that does.
     pub async fn poll_and_process_one_activity_task(&self) -> Result<bool, ChronicleError> {
-        let Some(task) = self.store.poll_activity_task(
+        let Some(task) = self.store.poll_activity_task_where(
             &self.config.task_queue,
             &self.config.worker_id,
             self.config.lease_duration,
+            &|task| self.knows_activity(task),
         )?
         else {
             return Ok(false);
         };
 
         let Some(handler) = self.activities.get(&task.activity_type) else {
-            let err = ActivityError::non_retryable(
-                "UnregisteredActivity",
-                format!("activity type not registered: {}", task.activity_type),
-            );
-            self.store.fail_activity_task(
-                &task.token,
-                &self.config.worker_id,
-                err.error_type,
-                err.message,
-                err.retryable,
-            )?;
-            return Ok(true);
+            return Err(ChronicleError::Internal(format!(
+                "store handed out an activity of the unwanted type {}",
+                task.activity_type
+            )));
         };
 
         let store_hb = Arc::clone(&self.store);
@@ -163,44 +221,114 @@ impl Worker {
         });
 
         let act_ctx = ActivityContext::new(
-            task.workflow_id,
-            task.run_id,
-            task.activity_id,
+            task.workflow_id.clone(),
+            task.run_id.clone(),
+            task.activity_id.clone(),
             task.attempt,
             heartbeat_fn,
         );
 
-        match handler.execute(act_ctx, task.input).await {
-            Ok(output) => {
+        let input = task.input.clone();
+        let execution = async move { handler.execute(act_ctx, input).await };
+        let reported = match self.execute_leased(&task, execution).await {
+            Some(Ok(output)) => {
                 self.store
-                    .complete_activity_task(&task.token, &self.config.worker_id, output)?;
+                    .complete_activity_task(&task.token, &self.config.worker_id, output)
             }
-            Err(err) => {
-                self.store.fail_activity_task(
-                    &task.token,
-                    &self.config.worker_id,
-                    err.error_type,
-                    err.message,
-                    err.retryable,
-                )?;
+            Some(Err(err)) => self.store.fail_activity_task(
+                &task.token,
+                &self.config.worker_id,
+                err.error_type,
+                err.message,
+                err.retryable,
+            ),
+            None => return Ok(true),
+        };
+        match reported {
+            Err(err) if is_lease_lost(&err) => {
+                warn!(
+                    worker_id = %self.config.worker_id,
+                    activity_type = %task.activity_type,
+                    "activity finished after it had timed out or its workflow had closed"
+                );
+                Ok(true)
             }
+            other => other.map(|()| true),
         }
-        Ok(true)
     }
 
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+    /// Runs an activity and keeps its lease alive meanwhile. Returns `None` if the lease is lost
+    /// because the attempt timed out or the workflow closed, in which case the activity is stopped.
+    async fn execute_leased(
+        &self,
+        task: &ActivityTask,
+        execution: impl Future<Output = Result<Value, ActivityError>> + Send + 'static,
+    ) -> Option<Result<Value, ActivityError>> {
+        // A task of its own, so that an activity that blocks its thread does not hold up the worker.
+        // Dropping the set aborts it.
+        let mut running = JoinSet::new();
+        running.spawn(execution);
+        let started = Instant::now();
+        let renew_every = (self.config.lease_duration / 3).max(Duration::from_millis(1));
+        let deadline = task
+            .start_to_close_timeout_ms
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
         loop {
-            let wf_did_work = match self.poll_and_process_one_workflow_task() {
-                Ok(worked) => worked,
-                Err(err) => {
-                    warn!(worker_id = %self.config.worker_id, %err, "workflow task error");
-                    false
-                }
+            let now = Instant::now();
+            let renew_at = match deadline {
+                Some(at) if at > now => at.min(now + renew_every),
+                _ => now + renew_every,
             };
-            let act_did_work = match self.poll_and_process_one_activity_task().await {
+            tokio::select! {
+                biased;
+                joined = running.join_next() => {
+                    return joined.map(|result| result.unwrap_or_else(|err| {
+                        let message = match err.try_into_panic() {
+                            Ok(panic) => panic_message(&*panic).to_owned(),
+                            Err(err) => err.to_string(),
+                        };
+                        Err(ActivityError::retryable("ActivityPanicked", message))
+                    }));
+                }
+                _ = tokio::time::sleep_until(renew_at) => {}
+            }
+            let renewed = self.store.renew_activity_lease(
+                &task.token,
+                &self.config.worker_id,
+                self.config.lease_duration,
+            );
+            if let Err(err) = renewed {
+                warn!(
+                    worker_id = %self.config.worker_id,
+                    activity_type = %task.activity_type,
+                    %err,
+                    "could not renew activity lease"
+                );
+                if is_lease_lost(&err) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        // Side by side, so that a long activity does not hold up workflow tasks.
+        tokio::join!(
+            self.run_loop(TaskKind::Workflow, shutdown.clone()),
+            self.run_loop(TaskKind::Activity, shutdown),
+        );
+    }
+
+    async fn run_loop(&self, kind: TaskKind, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            let polled = match kind {
+                TaskKind::Workflow => self.poll_and_process_one_workflow_task(),
+                TaskKind::Activity => self.poll_and_process_one_activity_task().await,
+            };
+            let did_work = match polled {
                 Ok(worked) => worked,
                 Err(err) => {
-                    warn!(worker_id = %self.config.worker_id, %err, "activity task error");
+                    warn!(worker_id = %self.config.worker_id, ?kind, %err, "task error");
                     false
                 }
             };
@@ -208,16 +336,28 @@ impl Worker {
             if *shutdown.borrow() {
                 break;
             }
-            if !(wf_did_work || act_did_work) {
-                tokio::select! {
-                    _ = tokio::time::sleep(self.config.poll_interval) => {}
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                }
+            if did_work {
+                // Processing a workflow task never waits, so let the other loop have its turn.
+                tokio::task::yield_now().await;
+            } else if stop_requested(&mut shutdown, self.config.poll_interval).await {
+                break;
             }
         }
     }
+}
+
+/// Whether the task no longer belongs to this worker, as opposed to the store having failed.
+fn is_lease_lost(err: &ChronicleError) -> bool {
+    matches!(
+        err,
+        ChronicleError::TaskNotFound(_) | ChronicleError::LeaseOwnershipMismatch
+    )
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }

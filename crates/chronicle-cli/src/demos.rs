@@ -40,7 +40,12 @@ pub fn register_demo_workflows(registry: &mut WorkflowRegistry) {
         let hold_ms = input.get("hold_ms").and_then(Value::as_u64).unwrap_or(5_000);
 
         let _ver = ctx.get_version("order_saga_outbox_v1", 1, 1)?;
-        let tx_id = ctx.new_uuid().to_string();
+        // Runs from before `idempotency_key` keep the ID they have already sent out.
+        let tx_id = match ctx.get_version("order_saga_tx_id", 0, 1)? {
+            0 => ctx.new_uuid(),
+            _ => ctx.idempotency_key()?,
+        }
+        .to_string();
 
         ctx.emit_outbox(
             "orders.events",
@@ -160,125 +165,147 @@ pub fn register_demo_workflows(registry: &mut WorkflowRegistry) {
         }
     });
 
-    registry.register("approval_timer", |ctx: WorkflowContext, input: Value| async move {
-        let request_id = input
-            .get("request_id")
-            .and_then(Value::as_str)
-            .unwrap_or("req-0")
-            .to_owned();
-        let timeout_ms = input
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(60_000);
+    registry.register(
+        "approval_timer",
+        |ctx: WorkflowContext, input: Value| async move {
+            let request_id = input
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("req-0")
+                .to_owned();
+            let timeout_ms = input
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(60_000);
 
-        let approve_fut = Box::pin(ctx.next_signal("approve"));
-        let timer_fut = Box::pin(ctx.sleep_named("approval-deadline", Duration::from_millis(timeout_ms)));
+            let approve_fut = Box::pin(ctx.next_signal("approve"));
+            let timer_fut =
+                Box::pin(ctx.sleep_named("approval-deadline", Duration::from_millis(timeout_ms)));
 
-        match select_first(approve_fut, timer_fut).await {
-            Either::Left(payload) => {
-                ctx.cancel_timer("approval-deadline")?;
-                let action = ctx
-                    .activity(
-                        "execute_approved_action",
-                        json!({ "request_id": request_id, "approval": payload }),
-                    )
-                    .await?;
-                ctx.emit_outbox(
-                    "approvals.events",
-                    &request_id,
-                    json!({ "event": "Approved", "request_id": request_id, "action": action }),
-                )?;
-                Ok(json!({ "status": "approved", "request_id": request_id, "action": action }))
+            match select_first(approve_fut, timer_fut).await {
+                Either::Left(payload) => {
+                    ctx.cancel_timer("approval-deadline")?;
+                    let action = ctx
+                        .activity(
+                            "execute_approved_action",
+                            json!({ "request_id": request_id, "approval": payload }),
+                        )
+                        .await?;
+                    ctx.emit_outbox(
+                        "approvals.events",
+                        &request_id,
+                        json!({ "event": "Approved", "request_id": request_id, "action": action }),
+                    )?;
+                    Ok(json!({ "status": "approved", "request_id": request_id, "action": action }))
+                }
+                Either::Right(_) => {
+                    ctx.emit_outbox(
+                        "approvals.events",
+                        &request_id,
+                        json!({ "event": "ApprovalExpired", "request_id": request_id }),
+                    )?;
+                    Ok(json!({ "status": "expired", "request_id": request_id }))
+                }
             }
-            Either::Right(_) => {
-                ctx.emit_outbox(
-                    "approvals.events",
-                    &request_id,
-                    json!({ "event": "ApprovalExpired", "request_id": request_id }),
-                )?;
-                Ok(json!({ "status": "expired", "request_id": request_id }))
-            }
-        }
-    });
+        },
+    );
 }
 
 pub fn register_demo_activities(registry: &mut ActivityRegistry, trace: DemoTrace) {
     let t = trace.clone();
-    registry.register("reserve_inventory", move |_ctx: ActivityContext, input: Value| {
-        let t = t.clone();
-        async move {
-            let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
-            t.record(format!("reserve_inventory({order_id})"));
-            Ok(json!({ "reservation_id": format!("res-{order_id}") }))
-        }
-    });
+    registry.register(
+        "reserve_inventory",
+        move |_ctx: ActivityContext, input: Value| {
+            let t = t.clone();
+            async move {
+                let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
+                t.record(format!("reserve_inventory({order_id})"));
+                Ok(json!({ "reservation_id": format!("res-{order_id}") }))
+            }
+        },
+    );
 
     let t = trace.clone();
-    registry.register("release_inventory", move |_ctx: ActivityContext, input: Value| {
-        let t = t.clone();
-        async move {
-            let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
-            t.record(format!("COMPENSATE release_inventory({order_id})"));
-            Ok(json!({ "released": true }))
-        }
-    });
+    registry.register(
+        "release_inventory",
+        move |_ctx: ActivityContext, input: Value| {
+            let t = t.clone();
+            async move {
+                let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
+                t.record(format!("COMPENSATE release_inventory({order_id})"));
+                Ok(json!({ "released": true }))
+            }
+        },
+    );
 
     let t = trace.clone();
-    registry.register("charge_payment", move |ctx: ActivityContext, input: Value| {
-        let t = t.clone();
-        async move {
-            let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
-            let attempt = {
-                let mut guard = t.payment_attempts.lock().unwrap_or_else(|e| e.into_inner());
-                *guard += 1;
-                *guard
-            };
-            if attempt == 1 {
+    registry.register(
+        "charge_payment",
+        move |ctx: ActivityContext, input: Value| {
+            let t = t.clone();
+            async move {
+                let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
+                let attempt = {
+                    let mut guard = t.payment_attempts.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard += 1;
+                    *guard
+                };
+                if attempt == 1 {
+                    t.record(format!(
+                        "charge_payment({order_id}) attempt={} -> transient error (will retry)",
+                        ctx.attempt
+                    ));
+                    return Err(ActivityError::retryable(
+                        "GatewayTimeout",
+                        "upstream payment gateway timed out",
+                    ));
+                }
+                ctx.heartbeat(Some(json!({ "stage": "captured" }))).await;
                 t.record(format!(
-                    "charge_payment({order_id}) attempt={} -> transient error (will retry)",
+                    "charge_payment({order_id}) attempt={} -> OK",
                     ctx.attempt
                 ));
-                return Err(ActivityError::retryable(
-                    "GatewayTimeout",
-                    "upstream payment gateway timed out",
-                ));
+                Ok(json!({ "charge_id": format!("chg-{order_id}") }))
             }
-            ctx.heartbeat(Some(json!({ "stage": "captured" }))).await;
-            t.record(format!("charge_payment({order_id}) attempt={} -> OK", ctx.attempt));
-            Ok(json!({ "charge_id": format!("chg-{order_id}") }))
-        }
-    });
+        },
+    );
 
     let t = trace.clone();
-    registry.register("refund_payment", move |_ctx: ActivityContext, input: Value| {
-        let t = t.clone();
-        async move {
-            let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
-            t.record(format!("COMPENSATE refund_payment({order_id})"));
-            Ok(json!({ "refunded": true }))
-        }
-    });
+    registry.register(
+        "refund_payment",
+        move |_ctx: ActivityContext, input: Value| {
+            let t = t.clone();
+            async move {
+                let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
+                t.record(format!("COMPENSATE refund_payment({order_id})"));
+                Ok(json!({ "refunded": true }))
+            }
+        },
+    );
 
     let t = trace.clone();
-    registry.register("book_shipment", move |ctx: ActivityContext, input: Value| {
-        let t = t.clone();
-        async move {
-            let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
-            let fail = input.get("fail").and_then(Value::as_bool).unwrap_or(false);
-            if fail {
-                t.record(format!(
-                    "book_shipment({order_id}) attempt={} -> carrier unavailable",
-                    ctx.attempt
-                ));
-                return Err(ActivityError::retryable(
-                    "CarrierUnavailable",
-                    "no shipping slots available",
-                ));
+    registry.register(
+        "book_shipment",
+        move |ctx: ActivityContext, input: Value| {
+            let t = t.clone();
+            async move {
+                let order_id = input.get("order_id").and_then(Value::as_str).unwrap_or("?");
+                let fail = input.get("fail").and_then(Value::as_bool).unwrap_or(false);
+                if fail {
+                    t.record(format!(
+                        "book_shipment({order_id}) attempt={} -> carrier unavailable",
+                        ctx.attempt
+                    ));
+                    return Err(ActivityError::retryable(
+                        "CarrierUnavailable",
+                        "no shipping slots available",
+                    ));
+                }
+                t.record(format!("book_shipment({order_id}) -> OK"));
+                Ok(json!({ "shipment_id": format!("shp-{order_id}") }))
             }
-            t.record(format!("book_shipment({order_id}) -> OK"));
-            Ok(json!({ "shipment_id": format!("shp-{order_id}") }))
-        }
-    });
+        },
+    );
 
     let t = trace;
     registry.register(

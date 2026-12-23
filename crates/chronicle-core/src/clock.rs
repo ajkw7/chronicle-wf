@@ -3,6 +3,11 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+/// The whole milliseconds in `duration`, at most `u64::MAX`.
+pub fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Abstraction over wall-clock time so tests can advance durable timers and timeouts deterministically.
 pub trait Clock: Send + Sync + fmt::Debug {
     fn now(&self) -> DateTime<Utc>;
@@ -41,10 +46,13 @@ impl ManualClock {
         Self::new(DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap_or_else(Utc::now))
     }
 
+    /// Moves the clock forward by `duration`, or to the last date that can be represented.
     pub fn advance(&self, duration: Duration) {
         if let Ok(mut guard) = self.inner.write() {
-            let delta = TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::seconds(0));
-            *guard += delta;
+            let end = TimeDelta::from_std(duration)
+                .ok()
+                .and_then(|delta| guard.checked_add_signed(delta));
+            *guard = end.unwrap_or(DateTime::<Utc>::MAX_UTC);
         }
     }
 
@@ -65,5 +73,22 @@ impl Clock for ManualClock {
             .read()
             .map(|guard| *guard)
             .unwrap_or_else(|_| Utc::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_clock_stops_at_the_last_date() {
+        // Too long for the calendar, and even for a `TimeDelta`.
+        for duration in [Duration::from_millis(i64::MAX as u64), Duration::MAX] {
+            let clock = ManualClock::epoch();
+            clock.advance(duration);
+            assert_eq!(clock.now(), DateTime::<Utc>::MAX_UTC, "{duration:?}");
+            clock.advance(Duration::from_secs(1));
+            assert_eq!(clock.now(), DateTime::<Utc>::MAX_UTC);
+        }
     }
 }
