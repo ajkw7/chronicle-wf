@@ -45,6 +45,8 @@ For HTTP basic authentication, put the credentials in the URL, preferably throug
 
 An activity may run until its `start_to_close_timeout`, or without limit if it has none, because its worker keeps renewing the lease. Set a timeout on anything that can hang.
 
+Inputs, outputs, signals and other payloads may be nested up to 100 levels deep. Requests with deeper ones are refused, a workflow turn that produces one fails and is retried, and an activity that returns one fails for good.
+
 A worker only takes activities of types it has registered, so during a rolling deployment old workers leave new activities to the new ones. It logs a warning the first time it meets an unknown type. An activity whose type no worker knows stays queued (`activity_tasks_pending` in `/api/v1/stats`) without using up attempts. With a `schedule_to_close_timeout` it fails into the DLQ when that has passed; without one it waits until a worker with the type starts. `start_to_close_timeout` only counts once a worker has taken the activity.
 
 A workflow task that fails is retried until it succeeds, so that a corrected workflow picks up where the broken one got stuck. The first 30 attempts are recorded in the history. After that, the newest attempt and its error overwrite the ones before, so `inspect` and `/api/v1/workflows/{id}/history` always show the current failure.
@@ -55,9 +57,9 @@ A workflow task that fails is retried until it succeeds, so that a corrected wor
 
 WAL files from earlier versions still open, and replay by the rules they were written under.
 
-The rules have versions; this version writes rules 4. A version that only knows earlier rules refuses a WAL with later ones, and the very first version, which does not know about rules at all, may misread it. To keep the way back open during an upgrade, or to go back:
+The rules have versions; this version writes rules 5. A version that only knows earlier rules refuses a WAL with later ones, and the very first version, which does not know about rules at all, may misread it. To keep the way back open during an upgrade, or to go back:
 
-- `serve --storage-rules N` (`CHRONICLE_STORAGE_RULES`, 2 to 4) makes new changes under earlier rules, so that a version that knows them can take over the data directory at any time. The improvements of later rules are missing meanwhile: with 3, signals and cancellations that arrive during a closing turn are recorded but not acted on, and 2 also brings back the bugs that rules 3 fixed. Leave the option out once the upgrade has proven itself.
+- `serve --storage-rules N` (`CHRONICLE_STORAGE_RULES`, 2 to 5) makes new changes under earlier rules, so that a version that knows them can take over the data directory at any time. The improvements of later rules are missing meanwhile: with 4, a workflow that awaits a timer it has canceled only goes on at the next event, with 3, signals and cancellations that arrive during a closing turn are also recorded but not acted on, and 2 also brings back the bugs that rules 3 fixed. Leave the option out once the upgrade has proven itself.
 - `chronicle compact --data-dir DIR` replaces the WAL by a snapshot, which earlier versions can read whatever rules led to it. Stop the server, run the command of the newer version, then start the older one. Use it to go back after changes were made under later rules.
 
 This covers the stored data. Workflow code also has to be able to replay the histories, as with any change to it.

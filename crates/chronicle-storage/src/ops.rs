@@ -1,3 +1,4 @@
+use crate::json::check_payload;
 use crate::state::StoreState;
 use crate::txn::Txn;
 use chronicle_core::{
@@ -492,8 +493,10 @@ const RULES_CAPPED: u32 = 3;
 /// A run does not complete, fail or end as canceled in a turn that has not seen the latest signals
 /// and cancellation. The turn is repeated instead.
 const RULES_SEEN: u32 = 4;
+/// Canceling a timer leads to another turn, in which the workflow learns that it was canceled.
+const RULES_CANCELED: u32 = 5;
 /// The rules that mutations are logged under, unless the store was told to use earlier ones.
-pub const RULES_CURRENT: u32 = RULES_SEEN;
+pub const RULES_CURRENT: u32 = RULES_CANCELED;
 /// The earliest rules that new mutations can be logged under. Versions that only know earlier ones
 /// do not check which rules a frame needs, so they cannot be relied on to read any.
 pub const RULES_OLDEST_WRITABLE: u32 = RULES_BOUNDED;
@@ -503,7 +506,57 @@ pub fn apply_mutation(
     state: &mut StoreState,
     mutation: &WalMutation,
 ) -> Result<(), ChronicleError> {
+    check_payloads(mutation)?;
     apply_mutation_by(state, mutation, RULES_CURRENT)
+}
+
+/// Fails if a payload that `mutation` would add is nested too deeply. Not for mutations from a WAL,
+/// which earlier versions may have written without this check.
+pub(crate) fn check_payloads(mutation: &WalMutation) -> Result<(), ChronicleError> {
+    match mutation {
+        WalMutation::StartWorkflow { req, .. } => check_payload(&req.input),
+        WalMutation::CompleteWorkflowTask { commands, .. } => commands
+            .iter()
+            .filter_map(command_payload)
+            .try_for_each(check_payload),
+        WalMutation::HeartbeatActivityTask { details, .. } => {
+            details.as_ref().map_or(Ok(()), check_payload)
+        }
+        WalMutation::CompleteActivityTask { output, .. } => check_payload(output),
+        WalMutation::SignalWorkflow { payload, .. } => check_payload(payload),
+        WalMutation::PollWorkflowTask { .. }
+        | WalMutation::FailWorkflowTask { .. }
+        | WalMutation::PollActivityTask { .. }
+        | WalMutation::RenewActivityLease { .. }
+        | WalMutation::FailActivityTask { .. }
+        | WalMutation::RequestCancelWorkflow { .. }
+        | WalMutation::FireDueTimers { .. }
+        | WalMutation::ReclaimExpiredLeases { .. }
+        | WalMutation::ClaimOutboxBatch { .. }
+        | WalMutation::MarkOutboxDispatched { .. }
+        | WalMutation::FailOutboxMessage { .. }
+        | WalMutation::RedriveDlqEntry { .. }
+        | WalMutation::PurgeDlqEntry { .. } => Ok(()),
+    }
+}
+
+fn command_payload(command: &Command) -> Option<&Value> {
+    match command {
+        Command::ScheduleActivity { input, .. }
+        | Command::RegisterCompensation { input, .. }
+        | Command::StartChildWorkflow { input, .. }
+        | Command::ContinueAsNew { input } => Some(input),
+        Command::RecordSideEffect { payload, .. } | Command::EnqueueOutbox { payload, .. } => {
+            Some(payload)
+        }
+        Command::RecordMarker { details, .. } | Command::CancelWorkflow { details } => {
+            Some(details)
+        }
+        Command::CompleteWorkflow { output } => Some(output),
+        Command::StartTimer { .. } | Command::CancelTimer { .. } | Command::FailWorkflow { .. } => {
+            None
+        }
+    }
 }
 
 /// Like [`apply_mutation`], for a mutation logged under earlier `rules`.
@@ -869,6 +922,10 @@ pub(crate) fn apply(
                                     timer_id: removed.timer_id,
                                 },
                             )?;
+                            // Something may be waiting for the timer.
+                            if rules >= RULES_CANCELED {
+                                state.needs_reschedule.insert(key.clone());
+                            }
                         }
                     }
                     Command::RecordSideEffect { seq, payload } => {
@@ -1888,6 +1945,7 @@ fn activity_timeout(task: &ActivityTask, now: DateTime<Utc>, rules: u32) -> Opti
     }
 }
 
+/// Tasks whose lease has expired are left to `ReclaimExpiredLeases`, which counts the lost attempt.
 pub fn pick_workflow_task(
     state: &StoreState,
     task_queue: &TaskQueue,
@@ -1896,15 +1954,13 @@ pub fn pick_workflow_task(
     state
         .workflow_tasks
         .values()
-        .filter(|t| {
-            &t.task_queue == task_queue
-                && t.visible_at <= now
-                && (t.leased_by.is_none() || t.lease_expires_at.is_some_and(|exp| exp <= now))
-        })
+        .filter(|t| &t.task_queue == task_queue && t.visible_at <= now && t.leased_by.is_none())
         .min_by_key(|t| (t.visible_at, t.created_at, t.scheduled_event_id))
         .map(|t| t.token.clone())
 }
 
+/// Tasks whose lease has expired or whose deadline has passed are left to `ReclaimExpiredLeases`,
+/// which counts the lost attempt and applies the retry policy.
 pub fn pick_activity_task(
     state: &StoreState,
     task_queue: &TaskQueue,
@@ -1917,7 +1973,8 @@ pub fn pick_activity_task(
         .filter(|t| {
             &t.task_queue == task_queue
                 && t.visible_at <= now
-                && (t.leased_by.is_none() || t.lease_expires_at.is_some_and(|exp| exp <= now))
+                && t.leased_by.is_none()
+                && t.schedule_to_close_deadline.is_none_or(|d| d > now)
                 && wanted(t)
         })
         .min_by_key(|t| (t.visible_at, t.created_at, t.scheduled_event_id))

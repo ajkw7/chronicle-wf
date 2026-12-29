@@ -315,6 +315,25 @@ async fn a_timer_cancellation_is_not_repeated_by_later_turns() {
 }
 
 #[tokio::test]
+async fn awaiting_a_canceled_timer_fails_without_waiting_for_anything_else() {
+    let h = Harness::new(|ctx: WorkflowContext, _: Value| async move {
+        let timer = ctx.sleep_named("deadline", Duration::from_secs(60));
+        ctx.next_signal("s").await;
+        ctx.cancel_timer("deadline")?;
+        let err = timer.await.unwrap_err();
+        ctx.activity("a", json!({})).await?;
+        Ok(json!(err.error_type))
+    });
+    h.turn();
+    h.signal("s");
+    h.turn();
+    h.turn();
+    h.activity().await;
+    h.turn();
+    assert_eq!(h.finish(), json!("TimerCanceled"));
+}
+
+#[tokio::test]
 async fn get_version_can_be_added_to_running_workflows() {
     let v2 = |ctx: WorkflowContext, _: Value| async move {
         let mut seen = Vec::new();

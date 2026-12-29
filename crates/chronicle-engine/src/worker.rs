@@ -129,8 +129,21 @@ impl Worker {
                 self.fail_workflow_task(&task, WorkflowTaskFailureCause::UnhandledError, message)?;
             }
             Ok(TurnOutcome::Commands(commands)) => {
-                self.store
-                    .complete_workflow_task(&task.token, &self.config.worker_id, commands)?;
+                let worker_id = &self.config.worker_id;
+                let completed = self
+                    .store
+                    .complete_workflow_task(&task.token, worker_id, commands);
+                // Recorded as a failure, so that the history tells why the workflow is stuck.
+                if let Err(ChronicleError::InvalidArgument(message)) = completed {
+                    warn!(%worker_id, %workflow_type, "workflow turn refused: {message}");
+                    self.fail_workflow_task(
+                        &task,
+                        WorkflowTaskFailureCause::UnhandledError,
+                        message,
+                    )?;
+                } else {
+                    completed?;
+                }
             }
             Ok(TurnOutcome::NonDeterminism(err)) => {
                 warn!(
@@ -216,7 +229,12 @@ impl Worker {
             let token = token_hb.clone();
             let worker_id = worker_hb.clone();
             Box::pin(async move {
-                let _ = store.heartbeat_activity_task(&token, &worker_id, details, lease_hb);
+                let beat =
+                    |details| store.heartbeat_activity_task(&token, &worker_id, details, lease_hb);
+                if let Err(ChronicleError::InvalidArgument(message)) = beat(details) {
+                    warn!(%worker_id, "heartbeat details dropped: {message}");
+                    let _ = beat(None);
+                }
             })
         });
 
@@ -232,8 +250,21 @@ impl Worker {
         let execution = async move { handler.execute(act_ctx, input).await };
         let reported = match self.execute_leased(&task, execution).await {
             Some(Ok(output)) => {
-                self.store
-                    .complete_activity_task(&task.token, &self.config.worker_id, output)
+                let worker_id = &self.config.worker_id;
+                match self
+                    .store
+                    .complete_activity_task(&task.token, worker_id, output)
+                {
+                    // Another attempt would most likely return the same.
+                    Err(ChronicleError::InvalidArgument(message)) => self.store.fail_activity_task(
+                        &task.token,
+                        worker_id,
+                        "InvalidOutput".into(),
+                        message,
+                        false,
+                    ),
+                    completed => completed,
+                }
             }
             Some(Err(err)) => self.store.fail_activity_task(
                 &task.token,

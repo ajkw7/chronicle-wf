@@ -10,7 +10,9 @@ use chronicle_engine::{
     WorkflowRegistry,
 };
 use chronicle_sdk::HistoryReplayer;
-use chronicle_storage::{RULES_CURRENT, RULES_OLDEST_WRITABLE, WalStore, WorkflowStore};
+use chronicle_storage::{
+    RULES_CURRENT, RULES_OLDEST_WRITABLE, WalStore, WorkflowStore, from_json_slice,
+};
 use clap::{Args, Parser, Subcommand};
 use demos::{DemoTrace, register_demo_activities, register_demo_workflows};
 use serde_json::json;
@@ -609,8 +611,8 @@ fn run_replay(
     history_path: PathBuf,
     workflow_name: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let raw = std::fs::read_to_string(&history_path)?;
-    let history: Vec<HistoryEvent> = serde_json::from_str(&raw)?;
+    let raw = std::fs::read(&history_path)?;
+    let history: Vec<HistoryEvent> = from_json_slice(&raw)?;
     let mut wf_reg = WorkflowRegistry::new();
     register_demo_workflows(&mut wf_reg);
     let def = wf_reg

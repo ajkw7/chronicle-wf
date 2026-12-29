@@ -532,3 +532,52 @@ async fn a_lease_may_be_endless() {
         );
     }
 }
+
+fn too_deep() -> Value {
+    (0..200).fold(json!(1), |inner, _| json!([inner]))
+}
+
+#[test]
+fn a_turn_with_a_payload_that_is_nested_too_deeply_is_recorded_as_failed() {
+    let (clock, store) = manual_store();
+    let mut workflows = WorkflowRegistry::new();
+    workflows.register(
+        "t",
+        |_: WorkflowContext, _: Value| async move { Ok(too_deep()) },
+    );
+    let broken = worker(&store, workflows, ActivityRegistry::new());
+    start(&store, "wf", "t");
+    assert!(broken.poll_and_process_one_workflow_task().unwrap());
+    let refused = |e: &EventPayload| {
+        matches!(e, EventPayload::WorkflowTaskFailed { message, .. }
+            if message.contains("levels deep"))
+    };
+    assert_eq!(count(&history(&store, "wf"), refused), 1);
+
+    // It is not repeated at once, and goes on when the workflow has been corrected.
+    assert!(!broken.poll_and_process_one_workflow_task().unwrap());
+    clock.advance(Duration::from_secs(1));
+    let mut workflows = WorkflowRegistry::new();
+    workflows.register(
+        "t",
+        |_: WorkflowContext, _: Value| async move { Ok(json!(1)) },
+    );
+    drain(&worker(&store, workflows, ActivityRegistry::new()));
+    assert_eq!(describe(&store, "wf").output, Some(json!(1)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_output_that_is_nested_too_deeply_fails_the_activity() {
+    let mut activities = ActivityRegistry::new();
+    activities.register("deep", |ctx: ActivityContext, _: Value| async move {
+        ctx.heartbeat(Some(too_deep())).await;
+        Ok(too_deep())
+    });
+    let (exec, events) = run_activity(ActivityOptions::new("deep", json!({})), activities).await;
+    assert_eq!(exec.status, WorkflowStatus::Failed);
+    let failed = |e: &EventPayload| {
+        matches!(e, EventPayload::ActivityTaskFailed { error_type, .. }
+            if error_type == "InvalidOutput")
+    };
+    assert_eq!(count(&events, failed), 1, "{events:#?}");
+}

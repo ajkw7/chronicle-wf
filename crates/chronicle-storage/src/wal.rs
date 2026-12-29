@@ -1,7 +1,8 @@
+use crate::json::from_json_slice;
 use crate::ops::{
     RULES_CURRENT, RULES_NUMBERED, RULES_OLDEST_WRITABLE, RULES_UNNUMBERED, WalMutation, apply,
-    apply_mutation_by, count_due_timers, count_reclaimable, pick_activity_task, pick_workflow_task,
-    resolve_seed,
+    apply_mutation_by, check_payloads, count_due_timers, count_reclaimable, pick_activity_task,
+    pick_workflow_task, resolve_seed,
 };
 use crate::state::StoreState;
 use crate::trait_def::WorkflowStore;
@@ -150,7 +151,7 @@ fn replay_wal(state: &mut StoreState, wal: &[u8]) -> Result<Replayed, ChronicleE
             RawFrame::Incomplete => break,
             RawFrame::Damaged(reason) => return Err(corrupt(reason)),
         };
-        let frame: Frame = serde_json::from_slice(payload)
+        let frame: Frame = from_json_slice(payload)
             .map_err(|err| corrupt(&format!("undecodable frame: {err}")))?;
         if offset == 0 && frame.seq.is_none() {
             legacy_wal = Some(
@@ -283,6 +284,7 @@ impl WalInner {
 
     fn commit(&mut self, mutation: WalMutation) -> Result<(), ChronicleError> {
         self.writer()?;
+        check_payloads(&mutation)?;
         let seq = self.state.last_seq + 1;
         // Returning early takes the changes back, so a mutation that fails never reaches the WAL and
         // one that cannot be written never reaches the state.
@@ -1054,6 +1056,8 @@ impl WorkflowStore for WalStore {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::json::{MAX_PAYLOAD_DEPTH, tests::nested};
+    use crate::memory::MemoryStore;
     use chronicle_core::{CommandSeq, EventPayload, ManualClock, OutboxId};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -2730,6 +2734,280 @@ mod tests {
         assert!(start(&store, "a").is_err());
         assert_eq!(state_json(&store), before);
         assert_eq!(fs::metadata(&wal).unwrap().len() as usize, ends[2]);
+    }
+
+    /// A WAL in which "wf" got a signal that is nested `levels` deep, as earlier versions wrote it.
+    fn wal_with_deep_signal(dir: &Path, levels: usize) {
+        let store = open(dir).unwrap();
+        start(&store, "wf").unwrap();
+        drop(store);
+        let deep = WalMutation::SignalWorkflow {
+            workflow_id: "wf".into(),
+            signal_name: "s".into(),
+            payload: nested(levels),
+            wf_task_token: TaskToken::generate(),
+            now: ManualClock::epoch().now(),
+        };
+        let path = dir.join("chronicle.wal");
+        let mut wal = fs::read(&path).unwrap();
+        wal.extend(encode_frame(2, 4, &deep).unwrap());
+        fs::write(&path, wal).unwrap();
+    }
+
+    #[test]
+    fn stores_with_deeply_nested_payloads_open() {
+        // Around the 128 levels at which JSON parsers give up, and at the limit.
+        for levels in (110..135).chain([490]) {
+            let dir = tempfile::tempdir().unwrap();
+            wal_with_deep_signal(dir.path(), levels);
+            let received = |store: &WalStore| {
+                let events = store.get_history(&"wf".into()).unwrap().unwrap();
+                events.into_iter().find_map(|e| match e.payload {
+                    EventPayload::SignalReceived { payload, .. } => Some(payload),
+                    _ => None,
+                })
+            };
+            let store = open(dir.path()).unwrap();
+            assert_eq!(received(&store), Some(nested(levels)));
+            store.compact().unwrap();
+            drop(store);
+            let store = open(dir.path()).unwrap();
+            assert_eq!(received(&store), Some(nested(levels)));
+        }
+    }
+
+    #[test]
+    fn a_store_nested_too_deeply_to_read_is_refused_unharmed() {
+        let dir = tempfile::tempdir().unwrap();
+        wal_with_deep_signal(dir.path(), 600);
+        let path = dir.path().join("chronicle.wal");
+        let before = fs::read(&path).unwrap();
+        let err = open(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("levels deep"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn payloads_nested_too_deeply_are_refused_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::epoch();
+        let wal: Arc<dyn WorkflowStore> = Arc::new(open(dir.path()).unwrap());
+        let memory: Arc<dyn WorkflowStore> = Arc::new(MemoryStore::new(clock.arc()));
+        for store in [wal, memory] {
+            let request = |id: &str, input: Value| StartWorkflowRequest {
+                workflow_id: id.into(),
+                workflow_type: "t".into(),
+                task_queue: "q".into(),
+                input,
+                retry_policy: RetryPolicy::default(),
+                id_reuse_policy: Default::default(),
+                search_attributes: BTreeMap::new(),
+                seed: None,
+            };
+            fn refused<T>(result: Result<T, ChronicleError>) {
+                let err = result.err().expect("should be refused");
+                assert!(matches!(err, ChronicleError::InvalidArgument(_)), "{err}");
+            }
+            let ok = || nested(MAX_PAYLOAD_DEPTH);
+            let deep = || nested(MAX_PAYLOAD_DEPTH + 1);
+
+            refused(store.start_workflow(request("wf", deep())));
+            assert!(store.get_workflow(&"wf".into()).unwrap().is_none());
+            store.start_workflow(request("wf", ok())).unwrap();
+            refused(store.signal_workflow(&"wf".into(), "s".into(), deep()));
+            store
+                .signal_workflow(&"wf".into(), "s".into(), ok())
+                .unwrap();
+
+            let activity = |input: Value| Command::ScheduleActivity {
+                seq: CommandSeq(1),
+                activity_id: "a".into(),
+                activity_type: "a".into(),
+                task_queue: "q".into(),
+                input,
+                retry_policy: RetryPolicy::default(),
+                schedule_to_close_timeout_ms: None,
+                start_to_close_timeout_ms: None,
+                heartbeat_timeout_ms: None,
+            };
+            let mut child = child(1);
+            if let Command::StartChildWorkflow { input, .. } = &mut child {
+                *input = deep();
+            }
+            let commands = [
+                activity(deep()),
+                child,
+                Command::RecordSideEffect {
+                    seq: CommandSeq(1),
+                    payload: deep(),
+                },
+                Command::RecordMarker {
+                    seq: CommandSeq(1),
+                    marker_name: "m".into(),
+                    details: deep(),
+                },
+                Command::EnqueueOutbox {
+                    seq: CommandSeq(1),
+                    outbox_id: "o".into(),
+                    topic: "t".into(),
+                    partition_key: "p".into(),
+                    payload: deep(),
+                    headers: BTreeMap::new(),
+                },
+                Command::RegisterCompensation {
+                    seq: CommandSeq(1),
+                    name: "c".into(),
+                    activity_type: "a".into(),
+                    task_queue: None,
+                    input: deep(),
+                    retry_policy: RetryPolicy::default(),
+                },
+                Command::CompleteWorkflow { output: deep() },
+                Command::CancelWorkflow { details: deep() },
+                Command::ContinueAsNew { input: deep() },
+            ];
+            let queue = "q".into();
+            let (task, _) = store
+                .poll_workflow_task(&queue, "w", LEASE)
+                .unwrap()
+                .unwrap();
+            let events = || store.get_history(&"wf".into()).unwrap().unwrap().len();
+            let before = events();
+            for command in commands {
+                let commands = vec![timer(2, 1000), command];
+                refused(store.complete_workflow_task(&task.token, "w", commands));
+                assert_eq!(events(), before);
+            }
+            store
+                .complete_workflow_task(&task.token, "w", vec![activity(ok())])
+                .unwrap();
+
+            let task = store.poll_activity_task(&queue, "w", LEASE);
+            let token = task.unwrap().unwrap().token;
+            refused(store.heartbeat_activity_task(&token, "w", Some(deep()), LEASE));
+            store
+                .heartbeat_activity_task(&token, "w", Some(ok()), LEASE)
+                .unwrap();
+            refused(store.complete_activity_task(&token, "w", deep()));
+            store.complete_activity_task(&token, "w", ok()).unwrap();
+        }
+
+        // Whatever was accepted can be read, from the WAL and from a snapshot.
+        let store = open(dir.path()).unwrap();
+        let live = state_json(&store);
+        store.compact().unwrap();
+        drop(store);
+        let bytes = fs::read(dir.path().join("chronicle.snap")).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(state_json(&open(dir.path()).unwrap()), live);
+    }
+
+    #[test]
+    fn floats_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).unwrap();
+        start(&store, "wf").unwrap();
+        let mut bits = 1u64;
+        let floats: Vec<f64> = std::iter::repeat_with(|| {
+            bits = bits.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            // In [1, 2), with random digits.
+            f64::from_bits((bits >> 12) | 0x3ff0_0000_0000_0000)
+        })
+        .take(1_000)
+        .collect();
+        store
+            .signal_workflow(&"wf".into(), "s".into(), json!(floats))
+            .unwrap();
+        let sent = |store: &WalStore| store.get_history(&"wf".into()).unwrap().unwrap();
+        let live = sent(&store);
+        drop(store);
+        let store = open(dir.path()).unwrap();
+        assert_eq!(sent(&store), live);
+        store.compact().unwrap();
+        drop(store);
+        assert_eq!(sent(&open(dir.path()).unwrap()), live);
+    }
+
+    #[test]
+    fn canceling_a_timer_leads_to_another_turn() {
+        for rules in RULES_OLDEST_WRITABLE..=RULES_CURRENT {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = ManualClock::epoch().arc();
+            let store = WalStore::open_with_rules(dir.path(), clock, rules).unwrap();
+            start(&store, "wf").unwrap();
+            turn(&store, "q", vec![timer(1, 1000), timer(2, 1000)]).unwrap();
+            signal(&store);
+            let cancel = |id: &str| Command::CancelTimer {
+                timer_id: id.into(),
+            };
+            let pending = || store.queue_stats().unwrap().workflow_tasks_pending;
+            turn(&store, "q", vec![cancel("t1")]).unwrap();
+            assert_eq!(pending(), usize::from(rules >= 5));
+            if rules < 5 {
+                signal(&store);
+            }
+            // Neither a timer that is gone nor a run that closes needs another turn.
+            turn(&store, "q", vec![cancel("t1")]).unwrap();
+            assert_eq!(pending(), 0);
+            signal(&store);
+            let complete = Command::CompleteWorkflow { output: json!(1) };
+            turn(&store, "q", vec![cancel("t2"), complete]).unwrap();
+            assert_eq!(pending(), 0);
+
+            let live = state_json(&store);
+            drop(store);
+            assert_eq!(state_json(&open(dir.path()).unwrap()), live);
+        }
+    }
+
+    #[test]
+    fn an_expired_lease_is_counted_before_the_task_is_handed_out_again() {
+        let clock = ManualClock::epoch();
+        let store = MemoryStore::new(clock.arc());
+        store
+            .start_workflow(StartWorkflowRequest {
+                workflow_id: "wf".into(),
+                workflow_type: "t".into(),
+                task_queue: "q".into(),
+                input: json!({}),
+                retry_policy: RetryPolicy::default(),
+                id_reuse_policy: Default::default(),
+                search_attributes: BTreeMap::new(),
+                seed: None,
+            })
+            .unwrap();
+        let queue: TaskQueue = "q".into();
+        let poll_workflow = || store.poll_workflow_task(&queue, "w", LEASE).unwrap();
+        assert_eq!(poll_workflow().unwrap().0.attempt, 1);
+        clock.advance(LEASE);
+        assert!(poll_workflow().is_none());
+        store.reclaim_expired_leases().unwrap();
+        let (task, _) = poll_workflow().unwrap();
+        assert_eq!(task.attempt, 2);
+
+        let activity = |n: u64, deadline: Option<u64>| Command::ScheduleActivity {
+            seq: CommandSeq(n),
+            activity_id: format!("a{n}"),
+            activity_type: "a".into(),
+            task_queue: queue.clone(),
+            input: json!({}),
+            retry_policy: RetryPolicy::no_retry(),
+            schedule_to_close_timeout_ms: deadline,
+            start_to_close_timeout_ms: None,
+            heartbeat_timeout_ms: None,
+        };
+        let commands = vec![activity(1, None), activity(2, Some(1_000))];
+        store
+            .complete_workflow_task(&task.token, "w", commands)
+            .unwrap();
+        let poll = || store.poll_activity_task(&queue, "w", LEASE).unwrap();
+        assert_eq!(poll().unwrap().activity_id, "a1");
+        clock.advance(LEASE);
+        // The only attempt of the first is lost, and the second is past its deadline.
+        assert!(poll().is_none());
+        let report = store.reclaim_expired_leases().unwrap();
+        assert_eq!(report.activity_tasks_timed_out_terminal, 2);
+        assert!(poll().is_none());
     }
 
     #[test]

@@ -571,3 +571,75 @@ async fn a_result_can_be_awaited_without_a_deadline() {
     assert!(worked);
     assert_eq!(result.unwrap().output, Some(json!("done")));
 }
+
+#[tokio::test]
+async fn a_failed_compensation_is_run_again_when_its_dlq_entry_is_redriven() {
+    let clock = ManualClock::epoch();
+    let store: Arc<dyn WorkflowStore> = Arc::new(MemoryStore::new(clock.arc()));
+    let undo_runs = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::clone(&undo_runs);
+
+    let mut wf_reg = WorkflowRegistry::new();
+    wf_reg.register("saga_wf", |ctx: WorkflowContext, input: Value| async move {
+        let mut saga = Saga::new(ctx.clone());
+        saga.add_compensation("undo_a", "undo_a", json!({ "order": 7 }))?;
+        let report = saga.compensate().await;
+        if !report.all_succeeded && input["wait"] == json!(true) {
+            let redrive = ctx.next_signal("dlq_redrive").await;
+            let subject = redrive["subject"].as_str().unwrap_or_default().to_owned();
+            ctx.activity(subject, redrive["payload"].clone()).await?;
+        }
+        Ok(json!({ "compensated_at_once": report.all_succeeded }))
+    });
+    let mut act_reg = ActivityRegistry::new();
+    act_reg.register("undo_a", move |_c, input: Value| {
+        // Fails for both workflows, and works once the cause is fixed.
+        let run = runs.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(input, json!({ "order": 7 }));
+            if run < 2 {
+                return Err(ActivityError::non_retryable("Down", "refund service down"));
+            }
+            Ok(json!("undone"))
+        }
+    });
+    let worker = [Worker::new(
+        Arc::clone(&store),
+        Arc::new(wf_reg),
+        Arc::new(act_reg),
+        WorkerConfig::new("w1", "main"),
+    )];
+    let sched = TimerAndLeaseService::new(Arc::clone(&store), Duration::from_millis(10));
+    for (id, wait) in [("waits", true), ("ends", false)] {
+        store
+            .start_workflow(start_req(id, "saga_wf", "main", json!({ "wait": wait })))
+            .unwrap();
+        pump(&worker, &sched, &clock, 32).await;
+    }
+
+    let status = |id: &str| {
+        store
+            .get_workflow(&WorkflowId::from(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    assert_eq!(status("waits"), WorkflowStatus::Running);
+    assert_eq!(status("ends"), WorkflowStatus::Completed);
+    let entries = store.list_dlq(false).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.subject == "undo_a"));
+
+    for entry in &entries {
+        store.redrive_dlq_entry(&entry.id).unwrap();
+        // A second click must not compensate twice.
+        assert!(store.redrive_dlq_entry(&entry.id).is_err());
+    }
+    pump(&worker, &sched, &clock, 32).await;
+
+    // Only the saga that was still waiting ran its compensation again.
+    assert_eq!(undo_runs.load(Ordering::SeqCst), 3);
+    assert_eq!(status("waits"), WorkflowStatus::Completed);
+    assert_eq!(status("ends"), WorkflowStatus::Completed);
+    assert!(store.list_dlq(false).unwrap().is_empty());
+}

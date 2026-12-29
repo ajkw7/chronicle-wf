@@ -1,3 +1,4 @@
+use crate::json::from_json_slice;
 use chronicle_core::{
     ActivityTask, DlqEntry, DlqEntryId, EventId, HistoryEvent, OutboxId, OutboxMessage, QueueStats,
     RunId, TaskToken, TimerRecord, WorkflowExecutionRecord, WorkflowId, WorkflowStatus,
@@ -140,7 +141,7 @@ impl StoreState {
     }
 
     pub fn from_snapshot_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let snap: StoreSnapshot = serde_json::from_slice(bytes)?;
+        let snap: StoreSnapshot = from_json_slice(bytes)?;
         Ok(Self {
             executions: snap.executions.into_iter().collect(),
             latest_runs: snap.latest_runs,

@@ -464,3 +464,31 @@ async fn bad_page_requests_are_refused() {
     let missing = "/api/v1/workflows/none/history?limit=1";
     assert_eq!(send_http(addr, "GET", missing, None).await.0, 404);
 }
+
+#[tokio::test]
+async fn payloads_nested_too_deeply_are_bad_requests() {
+    let client = WorkflowClient::new(Arc::new(MemoryStore::with_system_clock()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(client)).await.unwrap();
+    });
+
+    let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    let start = |input: String| {
+        format!(r#"{{"workflow_id":"wf","workflow_type":"t","task_queue":"q","input":{input}}}"#)
+    };
+    let signal = "/api/v1/workflows/wf/signal/s";
+    for (path, body, expected) in [
+        ("/api/v1/workflows", start(nested(101)), 400),
+        ("/api/v1/workflows", start(nested(100)), 201),
+        (signal, nested(101), 400),
+        (signal, nested(126), 400),
+        (signal, nested(100), 202),
+    ] {
+        let (status, answer) = send_http(addr, "POST", path, Some(&body)).await;
+        assert_eq!(status, expected, "{answer}");
+        assert_eq!(answer.contains("levels deep"), expected == 400, "{answer}");
+    }
+    server.abort();
+}
